@@ -815,4 +815,3 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "})();";
     }
 }
-
