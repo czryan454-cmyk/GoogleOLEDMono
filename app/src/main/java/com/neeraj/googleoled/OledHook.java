@@ -5,6 +5,7 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
+import android.graphics.Bitmap;
 import android.graphics.BlendMode;
 import android.graphics.BlendModeColorFilter;
 import android.graphics.Canvas;
@@ -18,10 +19,14 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.View;
 import android.view.Window;
+import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.TextView;
 
+import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -41,24 +46,25 @@ public final class OledHook implements IXposedHookLoadPackage {
     private static final int OLED_BLACK       = 0xFF000000;
     private static final int ELEVATED_CARD    = 0xFF121212;
     private static final int ELEVATED_SEARCH  = 0xFF141414;
-    private static final int OUTLINE_MONO     = 0xFF262626;
+    private static final int OUTLINE_MONO     = 0xFF2E2E2E;
     private static final int ON_ACCENT_DARK   = 0xFF0A0A0A;
 
-    // Resource-name cache sentinels (0x00 alpha cannot collide with opaque overrides)
     private static final int CACHE_VALUE_REMAP = 0x00000001;
     private static final int CACHE_KEEP_ORIG   = 0x00000002;
 
-    // Live ColorBlendr monochrome accent ramp (loaded before hooks attach)
-    private static volatile int sAccentLight     = 0xFFD0D0D0; // system_accent1_200
+    // Live ColorBlendr monochrome accent ramp (read once before hooks attach)
+    private static volatile int sAccentLight     = 0xFFD4D4D4; // system_accent1_200
     private static volatile int sAccentMid       = 0xFFA8A8A8; // system_accent1_300
+    private static volatile int sAccentBoxBorder = 0xFF3E3E3E; // crisp SERP box accent border
     private static volatile int sAccentContainer = 0xFF2E2E2E; // system_accent1_700
-    private static volatile int sAccentDarkCont  = 0xFF1A1A1A; // system_accent1_800
+    private static volatile int sAccentDarkCont  = 0xFF141414; // system_accent1_800
 
     private static volatile boolean sIsSearchApp = false;
-    private static volatile boolean sIsMessages  = false;
 
     private static final ConcurrentHashMap<Integer, Integer> sResCache = new ConcurrentHashMap<>(512);
     private static final Set<Class<?>> sHookedWebClients =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Class<?>> sHookedChromeClients =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     @Override
@@ -71,12 +77,12 @@ public final class OledHook implements IXposedHookLoadPackage {
         }
 
         sIsSearchApp = PKG_SEARCH.equals(pkg);
-        sIsMessages = PKG_MESSAGES.equals(pkg);
 
         // Read live ColorBlendr monochrome accents BEFORE attaching Resources hooks
         loadColorBlendrMonochromeAccents();
 
         hookResourcesAndTheme();
+        hookColorStateLists();
         hookWindowAndViews();
         hookDrawablesAndFilters();
         hookPaintAndCanvas();
@@ -115,16 +121,20 @@ public final class OledHook implements IXposedHookLoadPackage {
     private static void loadColorBlendrMonochromeAccents() {
         try {
             Resources sys = Resources.getSystem();
-            sAccentLight     = toMonochrome(sys.getColor(android.R.color.system_accent1_200, null), 0xFFD0D0D0);
+            sAccentLight     = toMonochrome(sys.getColor(android.R.color.system_accent1_200, null), 0xFFD4D4D4);
             sAccentMid       = toMonochrome(sys.getColor(android.R.color.system_accent1_300, null), 0xFFA8A8A8);
             sAccentContainer = toMonochrome(sys.getColor(android.R.color.system_accent1_700, null), 0xFF2E2E2E);
-            sAccentDarkCont  = toMonochrome(sys.getColor(android.R.color.system_accent1_800, null), 0xFF1A1A1A);
+            sAccentDarkCont  = toMonochrome(sys.getColor(android.R.color.system_accent1_800, null), 0xFF141414);
+            int rawBorder    = toMonochrome(sys.getColor(android.R.color.system_accent1_600, null), 0xFF3E3E3E);
+            int by = rawBorder & 0xFF;
+            if (by < 0x34) by = 0x3A;
+            else if (by > 0x58) by = 0x4E;
+            sAccentBoxBorder = 0xFF000000 | (by << 16) | (by << 8) | by;
         } catch (Throwable ignored) {
-            // Keep verified ColorBlendr monochrome fallbacks
+            // Keep verified ColorBlendr monochrome defaults
         }
     }
 
-    // Ensures even a slightly tinted Monet token stays cleanly neutral monochrome
     private static int toMonochrome(int color, int fallback) {
         int r = (color >>> 16) & 0xFF;
         int g = (color >>> 8) & 0xFF;
@@ -139,12 +149,6 @@ public final class OledHook implements IXposedHookLoadPackage {
         return 0xFF000000 | (y << 16) | (y << 8) | y;
     }
 
-    /**
-     * Zero-allocation integer remapper (hot path for Compose Paint & Resources).
-     * - Dark neutral surfaces -> #000000 (canvas) or #121212/#141414 (elevated cards/bubbles/pills)
-     * - Google/Play/Messages UI blues (195..240 deg) -> live ColorBlendr monochrome ramp
-     * - Green/Red/Yellow status badges, stars, and photos remain 100% untouched
-     */
     private static int remapColor(int color, boolean remapDarkSurfaces) {
         final int alpha = color & 0xFF000000;
         if (alpha == 0) return color;
@@ -160,45 +164,31 @@ public final class OledHook implements IXposedHookLoadPackage {
         final int min = (r <= g) ? Math.min(r, b) : Math.min(g, b);
         final int delta = max - min;
 
-        // 1. Dark near-neutral surfaces (handles #121212, #131314, #1B1B1F, #1E1F20, #1F1F1F, #202124, #303134)
+        // 1. Dark near-neutral surfaces -> #000000 canvas or #121212/#141414 elevated cards/pills
         if (remapDarkSurfaces && delta <= 16 && max <= 60) {
             if (sIsSearchApp) {
-                if (max <= 38) {
-                    return alpha; // Pure #000000 preserving alpha
-                }
-                if (max <= 58) {
-                    return alpha | (ELEVATED_SEARCH & 0x00FFFFFF);
-                }
+                if (max <= 38) return alpha;
+                if (max <= 58) return alpha | (ELEVATED_SEARCH & 0x00FFFFFF);
             } else {
-                // Play Store, Messages, Google TV: preserve distinct chat bubbles/chips above #000000
-                if (max <= 25) {
-                    return alpha;
-                }
-                if (max <= 48) {
-                    return alpha | (ELEVATED_CARD & 0x00FFFFFF);
-                }
+                if (max <= 25) return alpha;
+                if (max <= 48) return alpha | (ELEVATED_CARD & 0x00FFFFFF);
             }
             return color;
         }
 
-        // 2. Google UI Blue / Slate-Blue Accents (strictly 195..240 deg: b > g >= r and (b-g)/(b-r) >= 0.25)
+        // 2. Google / Play / Messages UI blues (195..240 deg) -> live ColorBlendr monochrome ramp
         if (delta >= 18 && b > g && g >= r && ((b - g) * 4 >= (b - r))) {
             final int y = (299 * r + 587 * g + 114 * b) / 1000;
             final int monoRgb;
             if (y >= 150) {
-                // Light blue buttons / active icons / links (#A8C7FA, #8AB4F8, #C2E7FF, #D3E3FD)
                 monoRgb = sAccentLight & 0x00FFFFFF;
             } else if (y >= 95) {
-                // Primary Google blue (#4285F4, #1A73E8, #0B57D0, #669DF6)
                 monoRgb = sAccentMid & 0x00FFFFFF;
             } else if (y >= 40) {
-                // Active nav pill / blue containers / RCS outgoing bubbles (#004A77, #0842A0, #394457)
                 monoRgb = sAccentContainer & 0x00FFFFFF;
             } else if (y >= 24 && b < 90) {
-                // Very dark blue-tinted surface (#1A2230, #1E2530) -> OLED black
                 monoRgb = 0x000000;
             } else {
-                // Deep navy on-primary text/icons (#062E6F, #041E49, #003355) -> crisp near-black
                 monoRgb = ON_ACCENT_DARK & 0x00FFFFFF;
             }
             return alpha | monoRgb;
@@ -214,7 +204,6 @@ public final class OledHook implements IXposedHookLoadPackage {
 
         int decision = CACHE_VALUE_REMAP;
         try {
-            // Skip framework android:* IDs except surface/accent tokens already handled by ColorBlendr
             if ((resId >>> 24) == 0x7F) {
                 String name = res.getResourceEntryName(resId);
                 if (name != null) {
@@ -230,12 +219,10 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     private static int classifyTokenName(String n) {
-        // Explicit preservation for semantic status/warning colors
         if (n.contains("error") || n.contains("yellow") || n.contains("green") || n.contains("red")) {
             return CACHE_KEEP_ORIG;
         }
 
-        // GM3 / M3 dark canvases & surface tiers (confirmed in Search, TV, Messages Probe 2)
         if (n.equals("gm3_sys_color_dark_background")
                 || n.equals("gm3_sys_color_dark_surface")
                 || n.equals("gm3_sys_color_dark_surface_dim")
@@ -256,7 +243,6 @@ public final class OledHook implements IXposedHookLoadPackage {
             return sIsSearchApp ? ELEVATED_SEARCH : ELEVATED_CARD;
         }
 
-        // Monochrome primary / secondary / tertiary accents synced to ColorBlendr
         if (n.equals("gm3_sys_color_dark_primary")
                 || n.equals("gm3_dark_default_color_primary")
                 || n.equals("m3_sys_color_dark_primary")) {
@@ -312,9 +298,7 @@ public final class OledHook implements IXposedHookLoadPackage {
                 }
 
                 int mapped = remapColor(orig, true);
-                if (mapped != orig) {
-                    param.setResult(mapped);
-                }
+                if (mapped != orig) param.setResult(mapped);
             }
         };
 
@@ -335,9 +319,41 @@ public final class OledHook implements IXposedHookLoadPackage {
                     if (orig == defVal) return;
 
                     int mapped = remapColor(orig, true);
-                    if (mapped != orig) {
-                        param.setResult(mapped);
-                    }
+                    if (mapped != orig) param.setResult(mapped);
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    // -------------------------------------------------------------------------
+    // Layer 1b: Stateful ColorStateList & TextView (Fixes Blue Bottom-Nav Labels)
+    // -------------------------------------------------------------------------
+    private static void hookColorStateLists() {
+        XC_MethodHook cslHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (!isNightMode()) return;
+                Object resObj = param.getResult();
+                if (!(resObj instanceof Integer)) return;
+                int orig = (Integer) resObj;
+                int mapped = remapColor(orig, true);
+                if (mapped != orig) param.setResult(mapped);
+            }
+        };
+
+        try {
+            XposedHelpers.findAndHookMethod(ColorStateList.class, "getColorForState", int[].class, int.class, cslHook);
+            XposedHelpers.findAndHookMethod(ColorStateList.class, "getDefaultColor", cslHook);
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod(TextView.class, "setTextColor", int.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!isNightMode()) return;
+                    int orig = (Integer) param.args[0];
+                    int mapped = remapColor(orig, false);
+                    if (mapped != orig) param.args[0] = mapped;
                 }
             });
         } catch (Throwable ignored) {}
@@ -417,14 +433,11 @@ public final class OledHook implements IXposedHookLoadPackage {
                     if (csl == null || csl.isStateful()) return;
                     int orig = csl.getDefaultColor();
                     int mapped = remapColor(orig, true);
-                    if (mapped != orig) {
-                        param.args[0] = ColorStateList.valueOf(mapped);
-                    }
+                    if (mapped != orig) param.args[0] = ColorStateList.valueOf(mapped);
                 }
             });
         } catch (Throwable ignored) {}
 
-        // Monochrome vector icon tints (UI blues only; preserve dark/status icon tints)
         XC_MethodHook accentOnlyHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -503,10 +516,7 @@ public final class OledHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (!isNightMode()) return;
-                    int r = (Integer) param.args[0];
-                    int g = (Integer) param.args[1];
-                    int b = (Integer) param.args[2];
-                    int orig = Color.rgb(r, g, b);
+                    int orig = Color.rgb((Integer) param.args[0], (Integer) param.args[1], (Integer) param.args[2]);
                     int mapped = remapColor(orig, true);
                     if (mapped != orig) {
                         param.args[0] = Color.red(mapped);
@@ -520,11 +530,7 @@ public final class OledHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (!isNightMode()) return;
-                    int a = (Integer) param.args[0];
-                    int r = (Integer) param.args[1];
-                    int g = (Integer) param.args[2];
-                    int b = (Integer) param.args[3];
-                    int orig = Color.argb(a, r, g, b);
+                    int orig = Color.argb((Integer) param.args[0], (Integer) param.args[1], (Integer) param.args[2], (Integer) param.args[3]);
                     int mapped = remapColor(orig, true);
                     if (mapped != orig) {
                         param.args[1] = Color.red(mapped);
@@ -537,9 +543,82 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 5: Google Search WebView SERP (SignalOLED Read-Then-Write + Observer)
+    // Layer 5: Google Search WebView SERP (Full Chain + Accented OLED Boxes)
     // -------------------------------------------------------------------------
+    private static void hookMethodIfDeclared(Class<?> cls, String name, Class<?>[] params, XC_MethodHook hook) {
+        try {
+            Method m = cls.getDeclaredMethod(name, params);
+            XposedBridge.hookMethod(m, hook);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void injectSerp(final WebView wv, final String hintUrl) {
+        if (wv == null || !isNightMode()) return;
+        try {
+            String url = (hintUrl != null && !hintUrl.isEmpty()) ? hintUrl : wv.getUrl();
+            if (!isGoogleSerpUrl(url)) return;
+            wv.setBackgroundColor(OLED_BLACK);
+            wv.evaluateJavascript(buildSearchOledJs(), null);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scheduleSerpInject(final WebView wv, final String hintUrl) {
+        if (wv == null || !isNightMode()) return;
+        if (hintUrl != null && !hintUrl.isEmpty() && !isGoogleSerpUrl(hintUrl)) return;
+        try {
+            wv.setBackgroundColor(OLED_BLACK);
+            wv.postDelayed(() -> injectSerp(wv, hintUrl), 150L);
+            wv.postDelayed(() -> injectSerp(wv, hintUrl), 600L);
+            wv.postDelayed(() -> injectSerp(wv, hintUrl), 1500L);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void hookWebViewClientHierarchy(Class<?> startCls, XC_MethodHook injectHook) {
+        for (Class<?> c = startCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            if (!WebViewClient.class.isAssignableFrom(c)) break;
+            if (!sHookedWebClients.add(c)) continue;
+            hookMethodIfDeclared(c, "onPageStarted", new Class<?>[]{WebView.class, String.class, Bitmap.class}, injectHook);
+            hookMethodIfDeclared(c, "onPageCommitVisible", new Class<?>[]{WebView.class, String.class}, injectHook);
+            hookMethodIfDeclared(c, "onPageFinished", new Class<?>[]{WebView.class, String.class}, injectHook);
+        }
+    }
+
+    private static void hookWebChromeClientHierarchy(Class<?> startCls, XC_MethodHook progressHook) {
+        for (Class<?> c = startCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            if (!WebChromeClient.class.isAssignableFrom(c)) break;
+            if (!sHookedChromeClients.add(c)) continue;
+            hookMethodIfDeclared(c, "onProgressChanged", new Class<?>[]{WebView.class, int.class}, progressHook);
+        }
+    }
+
     private static void hookSearchWebView() {
+        final XC_MethodHook clientInjectHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (p.args != null && p.args.length >= 2 && p.args[0] instanceof WebView) {
+                    WebView wv = (WebView) p.args[0];
+                    String url = (p.args[1] instanceof String) ? (String) p.args[1] : null;
+                    injectSerp(wv, url);
+                }
+            }
+        };
+
+        final XC_MethodHook chromeProgressHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (p.args != null && p.args.length >= 2 && p.args[0] instanceof WebView) {
+                    int prog = (Integer) p.args[1];
+                    if (prog >= 60) {
+                        injectSerp((WebView) p.args[0], null);
+                    }
+                }
+            }
+        };
+
+        // Hook base classes immediately so non-overridden callbacks still fire
+        hookWebViewClientHierarchy(WebViewClient.class, clientInjectHook);
+        hookWebChromeClientHierarchy(WebChromeClient.class, chromeProgressHook);
+
         try {
             XposedBridge.hookAllConstructors(WebView.class, new XC_MethodHook() {
                 @Override
@@ -555,40 +634,62 @@ public final class OledHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     WebViewClient client = (WebViewClient) param.args[0];
-                    if (client == null) return;
-                    Class<?> cls = client.getClass();
-                    if (!sHookedWebClients.add(cls)) return;
-
-                    XC_MethodHook injectHook = new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam p) {
-                            if (!isNightMode()) return;
-                            WebView wv = (WebView) p.args[0];
-                            String url = (String) p.args[1];
-                            if (wv != null && isGoogleSerpUrl(url)) {
-                                wv.setBackgroundColor(OLED_BLACK);
-                                wv.evaluateJavascript(buildSearchOledJs(), null);
-                            }
-                        }
-                    };
-
-                    try {
-                        XposedHelpers.findAndHookMethod(cls, "onPageCommitVisible", WebView.class, String.class, injectHook);
-                    } catch (Throwable ignored) {}
-                    try {
-                        XposedHelpers.findAndHookMethod(cls, "onPageFinished", WebView.class, String.class, injectHook);
-                    } catch (Throwable ignored) {}
+                    if (client != null) {
+                        hookWebViewClientHierarchy(client.getClass(), clientInjectHook);
+                    }
                 }
             });
+
+            XposedHelpers.findAndHookMethod(WebView.class, "setWebChromeClient", WebChromeClient.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    WebChromeClient client = (WebChromeClient) param.args[0];
+                    if (client != null) {
+                        hookWebChromeClientHierarchy(client.getClass(), chromeProgressHook);
+                    }
+                }
+            });
+
+            // Catch direct SERP loads (loadUrl / loadDataWithBaseURL / loadData)
+            XC_MethodHook loadUrlHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!(param.thisObject instanceof WebView)) return;
+                    String url = (param.args.length > 0 && param.args[0] instanceof String) ? (String) param.args[0] : null;
+                    if (url != null && url.startsWith("javascript:")) return;
+                    scheduleSerpInject((WebView) param.thisObject, url);
+                }
+            };
+            XposedHelpers.findAndHookMethod(WebView.class, "loadUrl", String.class, loadUrlHook);
+            XposedHelpers.findAndHookMethod(WebView.class, "loadUrl", String.class, Map.class, loadUrlHook);
+            XposedHelpers.findAndHookMethod(WebView.class, "loadData", String.class, String.class, String.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof WebView) {
+                        scheduleSerpInject((WebView) param.thisObject, null);
+                    }
+                }
+            });
+            XposedHelpers.findAndHookMethod(WebView.class, "loadDataWithBaseURL",
+                    String.class, String.class, String.class, String.class, String.class, loadUrlHook);
         } catch (Throwable ignored) {}
     }
 
     private static boolean isGoogleSerpUrl(String url) {
-        if (url == null || url.isEmpty() || url.startsWith("about:blank") || url.startsWith("data:")) {
+        if (url == null || url.isEmpty() || url.startsWith("about:") || url.startsWith("data:")) {
             return true;
         }
         String u = url.toLowerCase();
-        return u.contains("://www.google.") || u.contains("://google.") || u.contains(".google.com/");
+        int scheme = u.indexOf("://");
+        if (scheme < 0) return true;
+        int hostStart = scheme + 3;
+        int hostEnd = u.indexOf('/', hostStart);
+        String host = (hostEnd < 0) ? u.substring(hostStart) : u.substring(hostStart, hostEnd);
+        return host.equals("google.com")
+                || host.endsWith(".google.com")
+                || host.startsWith("www.google.")
+                || host.startsWith("google.")
+                || host.contains(".google.");
     }
 
     private static String hexRgb(int color) {
@@ -596,56 +697,68 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     private static String buildSearchOledJs() {
-        String accLight = hexRgb(sAccentLight);
-        String accMid   = hexRgb(sAccentMid);
-        String accCont  = hexRgb(sAccentContainer);
-        String accDark  = hexRgb(sAccentDarkCont);
+        String accLight  = hexRgb(sAccentLight);
+        String accMid    = hexRgb(sAccentMid);
+        String accBorder = hexRgb(sAccentBoxBorder);
+        String accCont   = hexRgb(sAccentContainer);
 
         return "(function(){"
-                + "if(window.__gOledMono)return;window.__gOledMono=1;"
                 + "var css='"
-                + ":root{--COEmY:#000!important;--xhUGwc:#000!important;--m3c1:#000!important;--m3c2:#0f0f0f!important;"
-                + "--m3c6:#0f0f0f!important;--m3c7:#141414!important;--m3c11:#e6e6e6!important;--m3c15:" + accLight + "!important;"
-                + "--m3c17:#222!important;--YLNNHc:#e6e6e6!important;--IXoxUe:#9e9e9e!important;--TMYS9:" + accLight + "!important;"
-                + "--JKqx2:" + accLight + "!important;--bbQxAb:#c6c6c6!important;--gS5jXb:#222!important;}"
+                + ":root{--COEmY:#000!important;--xhUGwc:#000!important;--m3c1:#000!important;--m3c2:#0a0a0a!important;"
+                + "--m3c6:#0d0d0d!important;--m3c7:#121212!important;--m3c11:#eaeaea!important;--m3c15:" + accLight + "!important;"
+                + "--m3c17:" + accBorder + "!important;--YLNNHc:#eaeaea!important;--IXoxUe:#9e9e9e!important;"
+                + "--TMYS9:" + accLight + "!important;--JKqx2:" + accLight + "!important;--bbQxAb:#c6c6c6!important;--gS5jXb:#242424!important;}"
                 + "html,body,#main,#cnt,#rcnt,#center_col,#search,#rso,#top_nav,#appbar,.srp,.sfbg,header,footer,"
-                + "[role=\"banner\"],[role=\"navigation\"],[role=\"main\"]{background:#000!important;background-color:#000!important;}"
+                + "[role=\"banner\"],[role=\"navigation\"],[role=\"main\"],[role=\"tablist\"],#hdtb,#hdtb-msb,#extabar{"
+                + "background:#000!important;background-color:#000!important;}"
+                // Accented OLED result cards & featured boxes
+                + ".g,.MjjYud>.Ww4FFb,.mnr-c,.xpd,.kp-wholepage,.ULSxyf,g-card,g-inner-card,[data-sokoban-container]{"
+                + "background:#080808!important;background-color:#080808!important;"
+                + "border:1px solid " + accBorder + "!important;border-radius:14px!important;}"
+                // Accented query refinement chips & search box
                 + "form[role=\"search\"]>div,textarea[name=\"q\"],input[name=\"q\"],.RNNXgb,.A8SBwf{"
-                + "background:#141414!important;border-color:#262626!important;}"
-                + ".g,.MjjYud,.mnr-c,.xpd,.kp-wholepage,.ULSxyf,[data-hveid]>.mnr-c{"
-                + "background:#0a0a0a!important;border:1px solid #1e1e1e!important;border-radius:14px!important;}"
-                + "a,a h3,[role=\"link\"],.LC20lb{color:" + accLight + "!important;}"
+                + "background:#0f0f0f!important;border:1px solid " + accBorder + "!important;}"
+                + "g-scrolling-carousel a,g-scrolling-carousel [role=\"button\"],[role=\"listitem\"]>a,"
+                + ".qR29te,.K8tyEc,.s75CSd{background-color:#0c0c0c!important;border:1px solid " + accBorder + "!important;border-radius:12px!important;}"
+                // Monochrome ColorBlendr links & active tab accent
+                + "a,a h3,[role=\"link\"],.LC20lb,.MBeuO,.oewGkc{color:" + accLight + "!important;}"
                 + "a:visited,a:visited h3{color:" + accMid + "!important;}"
-                + "[aria-selected=\"true\"],[aria-current=\"page\"]{background:" + accCont + "!important;color:#fff!important;border-color:#3a3a3a!important;}"
-                + "button,[role=\"button\"]{border-color:#262626!important;}"
-                + "[style*=\"background\"][style*=\"rgb(31, 31, 31)\"],[style*=\"background\"][style*=\"rgb(32, 33, 36)\"]{"
-                + "background-color:#000!important;}"
-                + "[style*=\"background\"][style*=\"rgb(48, 49, 52)\"],[style*=\"background\"][style*=\"rgb(40, 41, 44)\"]{"
-                + "background-color:" + accDark + "!important;}"
+                + "[aria-selected=\"true\"],[aria-current=\"page\"]{color:#fff!important;border-color:" + accLight + "!important;}"
+                + "hr,[role=\"separator\"]{border-color:#1f1f1f!important;background:#000!important;}"
                 + "';"
                 + "var st=document.getElementById('g-oled-mono');"
-                + "if(!st){st=document.createElement('style');st.id='g-oled-mono';st.textContent=css;"
-                + "(document.head||document.documentElement).appendChild(st);}"
-                // Two-phase Read-Then-Write sweep driven by rAF + scoped MutationObserver (0 polling)
+                + "if(!st){st=document.createElement('style');st.id='g-oled-mono';}"
+                + "st.textContent=css;"
+                + "(document.head||document.documentElement).appendChild(st);"
+                // Idempotent two-phase Read-Then-Write rAF sweep (safe across SPA/reused WebViews)
+                + "if(!window.__gOledRun){"
                 + "var q=new Set(),raf=0;"
-                + "function parseRgb(s){var m=/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/.exec(s);return m?[+m[1],+m[2],+m[3],m[4]===undefined?1:+m[4]]:null;}"
-                + "function flush(){raf=0;var nodes=Array.from(q);q.clear();var writes=[];"
+                + "function parseRgb(s){var m=/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/.exec(s);"
+                + "return m?[+m[1],+m[2],+m[3],m[4]===undefined?1:+m[4]]:null;}"
+                + "function flush(){raf=0;var nodes=Array.from(q);q.clear();var bgW=[],bdW=[],fgW=[];"
                 + "for(var i=0;i<nodes.length;i++){var el=nodes[i];if(!el||!el.isConnected)continue;"
-                + "var tag=el.tagName;if(tag==='IMG'||tag==='VIDEO'||tag==='SVG'||tag==='CANVAS'||tag==='PATH')continue;"
-                + "var cs=getComputedStyle(el);var bg=parseRgb(cs.backgroundColor);"
+                + "var tag=el.tagName;if(tag==='IMG'||tag==='VIDEO'||tag==='SVG'||tag==='CANVAS'||tag==='PATH'||tag==='PICTURE')continue;"
+                + "var cs=getComputedStyle(el);"
+                + "var bg=parseRgb(cs.backgroundColor);"
                 + "if(bg&&bg[3]>0.5){var mx=Math.max(bg[0],bg[1],bg[2]),mn=Math.min(bg[0],bg[1],bg[2]);"
-                + "if(mx-mn<=14&&mx>0&&mx<=40){writes.push([el,'#000']);}"
-                + "else if(mx-mn<=14&&mx>40&&mx<=58){writes.push([el,'#121212']);}"
-                + "else if(bg[2]>bg[1]&&bg[1]>=bg[0]&&(bg[2]-bg[0])>=20&&bg[2]<=130){writes.push([el,'" + accCont + "']);}}}"
-                + "for(var j=0;j<writes.length;j++){writes[j][0].style.setProperty('background-color',writes[j][1],'important');}}"
-                + "function schedule(root){if(!root||root.nodeType!==1)return;q.add(root);"
-                + "var ch=root.querySelectorAll('div,section,article,header,nav,aside');"
-                + "for(var i=0;i<ch.length&&i<350;i++)q.add(ch[i]);"
-                + "if(!raf)raf=requestAnimationFrame(flush);}"
-                + "schedule(document.body||document.documentElement);"
+                + "if(mx-mn<=16&&mx>0&&mx<=40){bgW.push([el,'#000']);}"
+                + "else if(mx-mn<=16&&mx>40&&mx<=64){bgW.push([el,'#0c0c0c']);bdW.push([el,'1px solid " + accBorder + "']);}"
+                + "else if(bg[2]>bg[1]&&bg[1]>=bg[0]&&(bg[2]-bg[0])>=20&&bg[2]<=145){bgW.push([el,'" + accCont + "']);bdW.push([el,'1px solid " + accBorder + "']);}}"
+                + "var fg=parseRgb(cs.color);"
+                + "if(fg&&fg[3]>0.5&&fg[2]>fg[1]&&fg[1]>=fg[0]&&(fg[2]-fg[0])>=24&&(fg[2]-fg[1])*4>=(fg[2]-fg[0])){"
+                + "fgW.push([el,'" + accLight + "']);}}"
+                + "for(var j=0;j<bgW.length;j++){bgW[j][0].style.setProperty('background-color',bgW[j][1],'important');}"
+                + "for(var k=0;k<bdW.length;k++){bdW[k][0].style.setProperty('border',bdW[k][1],'important');}"
+                + "for(var m=0;m<fgW.length;m++){fgW[m][0].style.setProperty('color',fgW[m][1],'important');}}"
+                + "window.__gOledRun=function(root){if(!root||root.nodeType!==1)return;q.add(root);"
+                + "var ch=root.querySelectorAll('div,section,article,header,nav,aside,a,span,h3,button,g-card');"
+                + "for(var i=0;i<ch.length&&i<450;i++)q.add(ch[i]);"
+                + "if(!raf)raf=requestAnimationFrame(flush);};"
                 + "new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){var ad=ms[i].addedNodes;"
-                + "for(var j=0;j<ad.length;j++)if(ad[j].nodeType===1)schedule(ad[j]);}})"
+                + "for(var j=0;j<ad.length;j++)if(ad[j].nodeType===1)window.__gOledRun(ad[j]);}})"
                 + ".observe(document.documentElement,{childList:true,subtree:true});"
+                + "}"
+                + "window.__gOledRun(document.body||document.documentElement);"
                 + "})();";
     }
 }
