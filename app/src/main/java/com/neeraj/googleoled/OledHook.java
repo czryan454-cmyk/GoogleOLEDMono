@@ -63,7 +63,6 @@ public final class OledHook implements IXposedHookLoadPackage {
     private static final int CACHE_VALUE_REMAP = 0x00000001;
     private static final int CACHE_KEEP_ORIG   = 0x00000002;
 
-    // Standard Android widget states for 100% public-API ColorStateList remapping
     private static final int[][] COMMON_STATES = new int[][]{
             new int[]{-android.R.attr.state_enabled},
             new int[]{android.R.attr.state_checked},
@@ -77,7 +76,7 @@ public final class OledHook implements IXposedHookLoadPackage {
     // Live ColorBlendr monochrome accent ramp (read once before hooks attach)
     private static volatile int sAccentLight     = 0xFFD4D4D4; // system_accent1_200
     private static volatile int sAccentMid       = 0xFFA8A8A8; // system_accent1_300
-    private static volatile int sAccentBoxBorder = 0xFF444444; // crisp SERP box border
+    private static volatile int sAccentBoxBorder = 0xFF3A3A3A; // subtle SERP card border
     private static volatile int sAccentContainer = 0xFF2E2E2E; // system_accent1_700
 
     private static volatile boolean sNightMode   = true;
@@ -115,7 +114,6 @@ public final class OledHook implements IXposedHookLoadPackage {
 
         sIsSearchApp = PKG_SEARCH.equals(pkg);
 
-        // Read live ColorBlendr monochrome accents BEFORE attaching Resources hooks
         loadColorBlendrMonochromeAccents();
 
         hookUiModeTracking();
@@ -129,7 +127,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             hookSearchWebView();
         }
 
-        XposedBridge.log(TAG + "v1.5 active in " + proc
+        XposedBridge.log(TAG + "v1.6 active in " + proc
                 + " (ok=" + sHooksOk.get() + " fail=" + sHooksFail.get()
                 + " accent=" + hexRgb(sAccentLight)
                 + " border=" + hexRgb(sAccentBoxBorder) + ")");
@@ -214,10 +212,10 @@ public final class OledHook implements IXposedHookLoadPackage {
             sAccentLight     = toMonochrome(sys.getColor(android.R.color.system_accent1_200, null), 0xFFD4D4D4);
             sAccentMid       = toMonochrome(sys.getColor(android.R.color.system_accent1_300, null), 0xFFA8A8A8);
             sAccentContainer = toMonochrome(sys.getColor(android.R.color.system_accent1_700, null), 0xFF2E2E2E);
-            int rawBorder    = toMonochrome(sys.getColor(android.R.color.system_accent1_600, null), 0xFF444444);
+            int rawBorder    = toMonochrome(sys.getColor(android.R.color.system_accent1_600, null), 0xFF3A3A3A);
             int by = rawBorder & 0xFF;
-            if (by < 0x38) by = 0x3E;
-            else if (by > 0x4E) by = 0x4A;
+            if (by < 0x32) by = 0x34;
+            else if (by > 0x42) by = 0x3E;
             sAccentBoxBorder = 0xFF000000 | (by << 16) | (by << 8) | by;
         } catch (Throwable ignored) {
             // Keep verified ColorBlendr monochrome defaults
@@ -253,8 +251,6 @@ public final class OledHook implements IXposedHookLoadPackage {
         final int min = (r <= g) ? Math.min(r, b) : Math.min(g, b);
         final int delta = max - min;
 
-        // 1. Dark near-neutral surfaces -> #000000 canvas or #121212/#141414 elevated pills/cards
-        // Search ceiling raised to 74 so GM3 search bar (#3C4043 / #3E4044) matches Drive's #141414 pill
         if (remapDarkSurfaces && delta <= 16 && max <= 74) {
             int out = color;
             if (sIsSearchApp) {
@@ -270,7 +266,6 @@ public final class OledHook implements IXposedHookLoadPackage {
             return out;
         }
 
-        // 2. Google / Play / Messages UI blues & sky-blues (188..245 deg) -> live ColorBlendr monochrome
         if (delta >= 18 && b > g && g >= r && ((b - g) * 6 >= (b - r))) {
             final int y = (299 * r + 587 * g + 114 * b) / 1000;
             final int monoRgb;
@@ -303,7 +298,6 @@ public final class OledHook implements IXposedHookLoadPackage {
             return (mapped != orig) ? ColorStateList.valueOf(mapped) : csl;
         }
 
-        // Probe standard widget states via 100% public API (immune to Android 16 hidden-API blocks)
         int defOrig = csl.getDefaultColor();
         int[] outColors = new int[COMMON_STATES.length];
         boolean changed = false;
@@ -441,7 +435,7 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 1b: Stateful ColorStateList, TextView & BackgroundTintList
+    // Layer 1b: Stateful ColorStateList & TextView
     // -------------------------------------------------------------------------
     private static void hookColorStateLists() {
         XC_MethodHook cslLookupHook = new XC_MethodHook() {
@@ -459,7 +453,6 @@ public final class OledHook implements IXposedHookLoadPackage {
         safeHookMethod(ColorStateList.class, "getColorForState", int[].class, int.class, cslLookupHook);
         safeHookMethod(ColorStateList.class, "getDefaultColor", cslLookupHook);
 
-        // Catch stateful ColorStateLists returned for nav labels/icons (accents only, never darken text)
         XC_MethodHook cslAccentReturnHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
@@ -539,7 +532,6 @@ public final class OledHook implements IXposedHookLoadPackage {
             }
         });
 
-        // Catches Material 3 search bar pill background tint (#3C4043 -> #141414)
         safeHookMethod(View.class, "setBackgroundTintList", ColorStateList.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -686,7 +678,7 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 5: Google Search WebView SERP (Clean OLED Canvas + Rounded Boxes)
+    // Layer 5: Google Search WebView SERP (Single Clean Box Per Section)
     // -------------------------------------------------------------------------
     private static void hookMethodIfDeclared(Class<?> cls, String name, Class<?>[] params, XC_MethodHook hook) {
         try {
@@ -748,7 +740,6 @@ public final class OledHook implements IXposedHookLoadPackage {
     private static void darkenWebViewBacking(WebView wv) {
         if (wv == null) return;
         try {
-            // Google's glqy subclass throws UnsupportedOperationException on setBackgroundColor; paint parent instead
             if (wv.getClass() == WebView.class) {
                 wv.setBackgroundColor(OLED_BLACK);
             } else {
@@ -981,24 +972,27 @@ public final class OledHook implements IXposedHookLoadPackage {
 
         return "(function(){try{"
                 + "var css='"
-                + ":root{--COEmY:#000!important;--xhUGwc:#000!important;--m3c1:#000!important;--m3c2:#0b0b0b!important;"
+                + ":root{--COEmY:#000!important;--xhUGwc:#000!important;--m3c1:#000!important;--m3c2:#0a0a0a!important;"
                 + "--m3c6:#0e0e0e!important;--m3c7:#141414!important;--m3c11:#eaeaea!important;--m3c15:" + accLight + "!important;"
                 + "--m3c17:" + accBorder + "!important;--YLNNHc:#eaeaea!important;--IXoxUe:#9e9e9e!important;"
                 + "--TMYS9:" + accLight + "!important;--JKqx2:" + accLight + "!important;--bbQxAb:#c6c6c6!important;--gS5jXb:#222!important;}"
                 + "html,body,#main,#cnt,#rcnt,#center_col,#search,#rso,#top_nav,#appbar,.srp,.sfbg,header,footer,"
                 + "[role=\"banner\"],[role=\"navigation\"],[role=\"main\"],[role=\"tablist\"],#hdtb,#hdtb-msb,#extabar{"
                 + "background:#000!important;background-color:#000!important;}"
-                // Keep top tab strip clean pure black with zero stray vertical borders
                 + "[role=\"tablist\"] *,#hdtb *,#top_nav *{border-left-width:0!important;border-right-width:0!important;}"
                 // Rounded query refinement chips
-                + "g-scrolling-carousel a,g-scrolling-carousel [role=\"button\"],.qR29te,.K8tyEc,.s75CSd{"
-                + "background-color:#0c0c0c!important;border:1px solid " + accBorder + "!important;border-radius:14px!important;}"
-                // Rounded accented result cards (applied cleanly by JS card tagger to prevent empty/nested boxes)
+                + "g-scrolling-carousel a[role=\"button\"],.qR29te,.K8tyEc,.s75CSd{"
+                + "background-color:#0e0e0e!important;border:1px solid " + accBorder + "!important;border-radius:14px!important;}"
+                // Inner carousel cards (e.g. NewsBytes inside AI Overview): soft dark tile, no heavy outer margin
+                + "[data-goled-card=\"1\"] g-card,[data-goled-card=\"1\"] g-inner-card{"
+                + "background:#121212!important;background-color:#121212!important;"
+                + "border:1px solid #282828!important;border-radius:14px!important;}"
+                // Single clean outer box per top-level SERP section (zero nesting)
                 + "[data-goled-card=\"1\"]{"
-                + "background:#0b0b0b!important;background-color:#0b0b0b!important;"
+                + "background:#0a0a0a!important;background-color:#0a0a0a!important;"
                 + "border:1px solid " + accBorder + "!important;border-radius:16px!important;"
-                + "margin:10px 8px!important;padding:12px 14px!important;box-sizing:border-box!important;overflow:hidden!important;}"
-                // Clean soft monochrome AI Overview highlights (no outline boxes around inline text)
+                + "margin:8px 6px!important;padding:10px 12px!important;box-sizing:border-box!important;overflow:hidden!important;}"
+                // Soft monochrome AI Overview highlights (no outline boxes)
                 + "mark,span[data-goled-hl=\"1\"]{"
                 + "background-color:#262626!important;color:#fff!important;border:none!important;border-radius:4px!important;padding:0 3px!important;}"
                 + "a,a h3,[role=\"link\"],.LC20lb,.MBeuO,.oewGkc{color:" + accLight + "!important;}"
@@ -1019,41 +1013,49 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "st.textContent=css;(document.head||document.documentElement).appendChild(st);"
                 + "if(mode==='none')mode='style';"
                 + "}catch(e){}"
-                // Idempotent two-phase Read-Then-Write sweep (0 polling, no tab hairlines, no inline text boxes)
+                // Idempotent two-phase Read-Then-Write sweep (strict 1-box deduplication + gradient fade fix)
                 + "if(!window.__gOledRun){"
                 + "var q=new Set(),raf=0;"
                 + "var SKIP_TAG={IMG:1,VIDEO:1,SVG:1,CANVAS:1,PATH:1,PICTURE:1,SCRIPT:1,STYLE:1};"
-                + "var INLINE_TAG={SPAN:1,MARK:1,A:1,P:1,EM:1,STRONG:1,B:1,I:1,H1:1,H2:1,H3:1,H4:1,LI:1,UL:1,OL:1};"
                 + "function parseRgb(s){var m=/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/.exec(s);"
                 + "return m?[+m[1],+m[2],+m[3],m[4]===undefined?1:+m[4]]:null;}"
                 + "function isBlue(c){return c&&c[3]>0.25&&c[2]>c[1]&&c[1]>=c[0]&&(c[2]-c[0])>=20&&(c[2]-c[1])*6>=(c[2]-c[0]);}"
                 + "function tagCards(){"
-                + "var cand=document.querySelectorAll('#rso>div,.MjjYud>div,.mnr-c,.xpd,.kp-wholepage,g-card,[data-sokoban-container]');"
+                + "var cand=document.querySelectorAll('#rso>div,.MjjYud,.mnr-c,.xpd,.kp-wholepage,[data-sokoban-container]');"
                 + "var toTag=[];"
                 + "for(var i=0;i<cand.length;i++){var el=cand[i];"
                 + "if(!el||!el.isConnected||el.hasAttribute('data-goled-card'))continue;"
                 + "if(el.closest('[data-goled-card],#hdtb,#top_nav,header,footer,[role=\"tablist\"],form[role=\"search\"],g-scrolling-carousel'))continue;"
-                + "if(el.offsetHeight<52||el.offsetWidth<140)continue;"
+                + "if(el.querySelector('[data-goled-card]'))continue;"
+                + "if(el.offsetHeight<56||el.offsetWidth<180)continue;"
+                + "if(el.offsetHeight>window.innerHeight*2.6)continue;"
                 + "if(!el.querySelector('a,h3,img,p,span'))continue;"
-                + "var sub=el.querySelectorAll('.mnr-c,.xpd,.kp-wholepage,.MjjYud,[data-sokoban-container]');"
-                + "if(sub.length>0)continue;"
-                + "toTag.push(el);}"
-                + "for(var j=0;j<toTag.length;j++){toTag[j].setAttribute('data-goled-card','1');}"
+                + "var multi=el.querySelectorAll(':scope>.MjjYud,:scope>.mnr-c,:scope>.g,:scope>div>.MjjYud');"
+                + "if(multi.length>=2)continue;"
+                + "var nested=false;"
+                + "for(var j=0;j<toTag.length;j++){if(toTag[j].contains(el)||el.contains(toTag[j])){nested=true;break;}}"
+                + "if(!nested)toTag.push(el);}"
+                + "for(var m=0;m<toTag.length;m++){toTag[m].setAttribute('data-goled-card','1');}"
                 + "}"
                 + "function flush(){raf=0;tagCards();var nodes=Array.from(q);q.clear();"
-                + "var bgW=[],bdColW=[],fgW=[],hlW=[];"
+                + "var bgW=[],biW=[],bdColW=[],fgW=[],hlW=[];"
                 + "for(var i=0;i<nodes.length;i++){var el=nodes[i];if(!el||!el.isConnected)continue;"
                 + "var tag=el.tagName;if(SKIP_TAG[tag]||el.hasAttribute('data-goled-card'))continue;"
-                + "var isInline=!!INLINE_TAG[tag];"
+                + "var cs=getComputedStyle(el);"
+                + "var isInline=(cs.display==='inline'||tag==='SPAN'||tag==='MARK');"
                 + "var inCard=!!el.closest('[data-goled-card]');"
                 + "var inNav=!!el.closest('[role=\"tablist\"],#hdtb,#top_nav,header');"
-                + "var cs=getComputedStyle(el);"
                 + "var bg=parseRgb(cs.backgroundColor);"
                 + "if(bg&&bg[3]>0.25){var mx=Math.max(bg[0],bg[1],bg[2]),mn=Math.min(bg[0],bg[1],bg[2]);"
                 + "if(isInline&&isBlue(bg)){hlW.push(el);}"
                 + "else if(!isInline&&mx-mn<=18&&mx>0&&mx<=44){bgW.push([el,inCard?'transparent':'#000']);}"
-                + "else if(!isInline&&mx-mn<=18&&mx>44&&mx<=74){bgW.push([el,inNav?'#000':'#141414']);}"
+                + "else if(!isInline&&mx-mn<=18&&mx>44&&mx<=78){bgW.push([el,inNav?'#000':'#121212']);}"
                 + "else if(!isInline&&isBlue(bg)){bgW.push([el,'" + accCont + "']);}}"
+                + "if(!isInline){"
+                + "var bi=cs.backgroundImage;"
+                + "if(bi&&bi.indexOf('linear-gradient')>=0&&bi.indexOf('url(')<0){"
+                + "if(/rgba?\\(\\s*(?:1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9])\\s*,\\s*(?:1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9])\\s*,\\s*(?:1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9])/.test(bi)){"
+                + "biW.push([el,inCard?'linear-gradient(180deg,rgba(10,10,10,0) 0%,#0a0a0a 88%)':'linear-gradient(180deg,rgba(0,0,0,0) 0%,#000 88%)']);}}}"
                 + "if(!isInline&&!inNav){"
                 + "var hasBd=(parseFloat(cs.borderTopWidth)>0||parseFloat(cs.borderBottomWidth)>0||parseFloat(cs.borderLeftWidth)>0||parseFloat(cs.borderRightWidth)>0);"
                 + "if(hasBd){var bdc=parseRgb(cs.borderTopColor)||parseRgb(cs.borderBottomColor);"
@@ -1062,6 +1064,7 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "var fg=parseRgb(cs.color);"
                 + "if(isBlue(fg)){fgW.push([el,'" + accLight + "']);}}"
                 + "for(var j=0;j<bgW.length;j++){bgW[j][0].style.setProperty('background-color',bgW[j][1],'important');}"
+                + "for(var g=0;g<biW.length;g++){biW[g][0].style.setProperty('background-image',biW[g][1],'important');}"
                 + "for(var k=0;k<bdColW.length;k++){bdColW[k][0].style.setProperty('border-color',bdColW[k][1],'important');}"
                 + "for(var m=0;m<fgW.length;m++){fgW[m][0].style.setProperty('color',fgW[m][1],'important');}"
                 + "for(var h=0;h<hlW.length;h++){hlW[h].setAttribute('data-goled-hl','1');}}"
