@@ -22,6 +22,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.Window;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -62,10 +63,21 @@ public final class OledHook implements IXposedHookLoadPackage {
     private static final int CACHE_VALUE_REMAP = 0x00000001;
     private static final int CACHE_KEEP_ORIG   = 0x00000002;
 
+    // Standard Android widget states for 100% public-API ColorStateList remapping
+    private static final int[][] COMMON_STATES = new int[][]{
+            new int[]{-android.R.attr.state_enabled},
+            new int[]{android.R.attr.state_checked},
+            new int[]{android.R.attr.state_selected},
+            new int[]{android.R.attr.state_activated},
+            new int[]{android.R.attr.state_pressed},
+            new int[]{android.R.attr.state_focused},
+            new int[]{}
+    };
+
     // Live ColorBlendr monochrome accent ramp (read once before hooks attach)
     private static volatile int sAccentLight     = 0xFFD4D4D4; // system_accent1_200
     private static volatile int sAccentMid       = 0xFFA8A8A8; // system_accent1_300
-    private static volatile int sAccentBoxBorder = 0xFF4C4C4C; // crisp SERP box border
+    private static volatile int sAccentBoxBorder = 0xFF444444; // crisp SERP box border
     private static volatile int sAccentContainer = 0xFF2E2E2E; // system_accent1_700
 
     private static volatile boolean sNightMode   = true;
@@ -117,7 +129,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             hookSearchWebView();
         }
 
-        XposedBridge.log(TAG + "v1.4 active in " + proc
+        XposedBridge.log(TAG + "v1.5 active in " + proc
                 + " (ok=" + sHooksOk.get() + " fail=" + sHooksFail.get()
                 + " accent=" + hexRgb(sAccentLight)
                 + " border=" + hexRgb(sAccentBoxBorder) + ")");
@@ -202,10 +214,10 @@ public final class OledHook implements IXposedHookLoadPackage {
             sAccentLight     = toMonochrome(sys.getColor(android.R.color.system_accent1_200, null), 0xFFD4D4D4);
             sAccentMid       = toMonochrome(sys.getColor(android.R.color.system_accent1_300, null), 0xFFA8A8A8);
             sAccentContainer = toMonochrome(sys.getColor(android.R.color.system_accent1_700, null), 0xFF2E2E2E);
-            int rawBorder    = toMonochrome(sys.getColor(android.R.color.system_accent1_600, null), 0xFF4C4C4C);
+            int rawBorder    = toMonochrome(sys.getColor(android.R.color.system_accent1_600, null), 0xFF444444);
             int by = rawBorder & 0xFF;
-            if (by < 0x3C) by = 0x46;
-            else if (by > 0x60) by = 0x56;
+            if (by < 0x38) by = 0x3E;
+            else if (by > 0x4E) by = 0x4A;
             sAccentBoxBorder = 0xFF000000 | (by << 16) | (by << 8) | by;
         } catch (Throwable ignored) {
             // Keep verified ColorBlendr monochrome defaults
@@ -241,15 +253,16 @@ public final class OledHook implements IXposedHookLoadPackage {
         final int min = (r <= g) ? Math.min(r, b) : Math.min(g, b);
         final int delta = max - min;
 
-        // 1. Dark near-neutral surfaces -> #000000 canvas or #121212/#141414 elevated cards/pills
-        if (remapDarkSurfaces && delta <= 16 && max <= 60) {
+        // 1. Dark near-neutral surfaces -> #000000 canvas or #121212/#141414 elevated pills/cards
+        // Search ceiling raised to 74 so GM3 search bar (#3C4043 / #3E4044) matches Drive's #141414 pill
+        if (remapDarkSurfaces && delta <= 16 && max <= 74) {
             int out = color;
             if (sIsSearchApp) {
                 if (max <= 38) out = alpha;
-                else if (max <= 58) out = alpha | (ELEVATED_SEARCH & 0x00FFFFFF);
+                else out = alpha | (ELEVATED_SEARCH & 0x00FFFFFF);
             } else {
                 if (max <= 25) out = alpha;
-                else if (max <= 48) out = alpha | (ELEVATED_CARD & 0x00FFFFFF);
+                else if (max <= 54) out = alpha | (ELEVATED_CARD & 0x00FFFFFF);
             }
             if (out != color && sLoggedRemap.compareAndSet(false, true)) {
                 XposedBridge.log(TAG + "native remap active (" + hexRgb(color) + " -> " + hexRgb(out) + ")");
@@ -257,8 +270,8 @@ public final class OledHook implements IXposedHookLoadPackage {
             return out;
         }
 
-        // 2. Google / Play / Messages UI blues (195..240 deg) -> live ColorBlendr monochrome ramp
-        if (delta >= 18 && b > g && g >= r && ((b - g) * 4 >= (b - r))) {
+        // 2. Google / Play / Messages UI blues & sky-blues (188..245 deg) -> live ColorBlendr monochrome
+        if (delta >= 18 && b > g && g >= r && ((b - g) * 6 >= (b - r))) {
             final int y = (299 * r + 587 * g + 114 * b) / 1000;
             final int monoRgb;
             if (y >= 150) {
@@ -280,6 +293,27 @@ public final class OledHook implements IXposedHookLoadPackage {
         }
 
         return color;
+    }
+
+    private static ColorStateList remapColorStateList(ColorStateList csl, boolean remapDarkSurfaces) {
+        if (csl == null) return null;
+        if (!csl.isStateful()) {
+            int orig = csl.getDefaultColor();
+            int mapped = remapColor(orig, remapDarkSurfaces);
+            return (mapped != orig) ? ColorStateList.valueOf(mapped) : csl;
+        }
+
+        // Probe standard widget states via 100% public API (immune to Android 16 hidden-API blocks)
+        int defOrig = csl.getDefaultColor();
+        int[] outColors = new int[COMMON_STATES.length];
+        boolean changed = false;
+        for (int i = 0; i < COMMON_STATES.length; i++) {
+            int orig = csl.getColorForState(COMMON_STATES[i], defOrig);
+            int mapped = remapColor(orig, remapDarkSurfaces);
+            outColors[i] = mapped;
+            if (mapped != orig) changed = true;
+        }
+        return changed ? new ColorStateList(COMMON_STATES, outColors) : csl;
     }
 
     private static int resolveNamedResource(Resources res, int resId) {
@@ -322,7 +356,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         }
 
         if (n.contains("dark") && n.contains("surface_container_high")) {
-            return sIsSearchApp ? 0xFF1A1A1A : 0xFF181818;
+            return sIsSearchApp ? ELEVATED_SEARCH : 0xFF161616;
         }
         if (n.contains("dark") && n.contains("surface_container")) {
             return sIsSearchApp ? ELEVATED_SEARCH : ELEVATED_CARD;
@@ -407,10 +441,10 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 1b: Stateful ColorStateList & TextView
+    // Layer 1b: Stateful ColorStateList, TextView & BackgroundTintList
     // -------------------------------------------------------------------------
     private static void hookColorStateLists() {
-        XC_MethodHook cslHook = new XC_MethodHook() {
+        XC_MethodHook cslLookupHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (!sNightMode) return;
@@ -422,8 +456,23 @@ public final class OledHook implements IXposedHookLoadPackage {
             }
         };
 
-        safeHookMethod(ColorStateList.class, "getColorForState", int[].class, int.class, cslHook);
-        safeHookMethod(ColorStateList.class, "getDefaultColor", cslHook);
+        safeHookMethod(ColorStateList.class, "getColorForState", int[].class, int.class, cslLookupHook);
+        safeHookMethod(ColorStateList.class, "getDefaultColor", cslLookupHook);
+
+        // Catch stateful ColorStateLists returned for nav labels/icons (accents only, never darken text)
+        XC_MethodHook cslAccentReturnHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (!sNightMode) return;
+                Object res = param.getResult();
+                if (!(res instanceof ColorStateList)) return;
+                ColorStateList orig = (ColorStateList) res;
+                ColorStateList mapped = remapColorStateList(orig, false);
+                if (mapped != orig) param.setResult(mapped);
+            }
+        };
+        safeHookMethod(Resources.class, "getColorStateList", int.class, Resources.Theme.class, cslAccentReturnHook);
+        safeHookMethod(TypedArray.class, "getColorStateList", int.class, cslAccentReturnHook);
 
         safeHookMethod(TextView.class, "setTextColor", int.class, new XC_MethodHook() {
             @Override
@@ -434,10 +483,20 @@ public final class OledHook implements IXposedHookLoadPackage {
                 if (mapped != orig) param.args[0] = mapped;
             }
         });
+
+        safeHookMethod(TextView.class, "setTextColor", ColorStateList.class, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!sNightMode) return;
+                ColorStateList orig = (ColorStateList) param.args[0];
+                ColorStateList mapped = remapColorStateList(orig, false);
+                if (mapped != orig) param.args[0] = mapped;
+            }
+        });
     }
 
     // -------------------------------------------------------------------------
-    // Layer 2: Activity Window, PhoneWindow Bars & View Backgrounds
+    // Layer 2: Activity Window, PhoneWindow Bars & View Backgrounds/Tints
     // -------------------------------------------------------------------------
     private static void hookWindowAndViews() {
         safeHookMethod(Activity.class, "onCreate", Bundle.class, new XC_MethodHook() {
@@ -479,6 +538,17 @@ public final class OledHook implements IXposedHookLoadPackage {
                 if (mapped != orig) param.args[0] = mapped;
             }
         });
+
+        // Catches Material 3 search bar pill background tint (#3C4043 -> #141414)
+        safeHookMethod(View.class, "setBackgroundTintList", ColorStateList.class, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!sNightMode) return;
+                ColorStateList orig = (ColorStateList) param.args[0];
+                ColorStateList mapped = remapColorStateList(orig, true);
+                if (mapped != orig) param.args[0] = mapped;
+            }
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -502,11 +572,9 @@ public final class OledHook implements IXposedHookLoadPackage {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 if (!sNightMode) return;
-                ColorStateList csl = (ColorStateList) param.args[0];
-                if (csl == null || csl.isStateful()) return;
-                int orig = csl.getDefaultColor();
-                int mapped = remapColor(orig, true);
-                if (mapped != orig) param.args[0] = ColorStateList.valueOf(mapped);
+                ColorStateList orig = (ColorStateList) param.args[0];
+                ColorStateList mapped = remapColorStateList(orig, true);
+                if (mapped != orig) param.args[0] = mapped;
             }
         });
 
@@ -521,6 +589,15 @@ public final class OledHook implements IXposedHookLoadPackage {
         };
 
         safeHookMethod(Drawable.class, "setTint", int.class, accentOnlyHook);
+        safeHookMethod(Drawable.class, "setTintList", ColorStateList.class, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!sNightMode) return;
+                ColorStateList orig = (ColorStateList) param.args[0];
+                ColorStateList mapped = remapColorStateList(orig, false);
+                if (mapped != orig) param.args[0] = mapped;
+            }
+        });
         safeHookCtor(PorterDuffColorFilter.class, int.class, PorterDuff.Mode.class, accentOnlyHook);
         safeHookCtor(BlendModeColorFilter.class, int.class, BlendMode.class, accentOnlyHook);
     }
@@ -609,7 +686,7 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 5: Google Search WebView SERP (Bypass glqy Override + V8 Verify)
+    // Layer 5: Google Search WebView SERP (Clean OLED Canvas + Rounded Boxes)
     // -------------------------------------------------------------------------
     private static void hookMethodIfDeclared(Class<?> cls, String name, Class<?>[] params, XC_MethodHook hook) {
         try {
@@ -668,14 +745,28 @@ public final class OledHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static void darkenWebViewBacking(WebView wv) {
+        if (wv == null) return;
+        try {
+            // Google's glqy subclass throws UnsupportedOperationException on setBackgroundColor; paint parent instead
+            if (wv.getClass() == WebView.class) {
+                wv.setBackgroundColor(OLED_BLACK);
+            } else {
+                ViewParent p = wv.getParent();
+                if (p instanceof View) {
+                    ((View) p).setBackgroundColor(OLED_BLACK);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static boolean evalJsBypassingSubclass(WebView wv, String js) {
         ValueCallback<String> cb = res -> {
-            if (res != null && sLoggedJsRes.compareAndSet(false, true)) {
+            if (res != null && !res.contains("els=0") && sLoggedJsRes.compareAndSet(false, true)) {
                 XposedBridge.log(TAG + "SERP JS -> " + res);
             }
         };
 
-        // Path 1: Invoke WebView.evaluateJavascript directly (bypasses any glqy override & our hook)
         if (sWebViewEvalJsMethod != null) {
             try {
                 XposedBridge.invokeOriginalMethod(sWebViewEvalJsMethod, wv, new Object[]{js, cb});
@@ -685,7 +776,6 @@ public final class OledHook implements IXposedHookLoadPackage {
             }
         }
 
-        // Path 2: Standard virtual call with non-null ValueCallback
         sInOurEvalJs.set(Boolean.TRUE);
         try {
             wv.evaluateJavascript(js, cb);
@@ -696,7 +786,6 @@ public final class OledHook implements IXposedHookLoadPackage {
             sInOurEvalJs.remove();
         }
 
-        // Path 3: Legacy javascript: URI fallback
         try {
             wv.loadUrl("javascript:" + js);
             return true;
@@ -717,14 +806,10 @@ public final class OledHook implements IXposedHookLoadPackage {
             if (minGapMs > 0 && shouldThrottleInject(wv, minGapMs)) return;
 
             attachLiveWebViewClients(wv);
-            try {
-                wv.setBackgroundColor(OLED_BLACK);
-            } catch (Throwable t) {
-                logErrOnce("wv.setBg", t);
-            }
+            darkenWebViewBacking(wv);
 
             if (evalJsBypassingSubclass(wv, buildSearchOledJs())) {
-                if (sLoggedSerp.compareAndSet(false, true)) {
+                if (url != null && url.contains("/search") && sLoggedSerp.compareAndSet(false, true)) {
                     XposedBridge.log(TAG + "SERP injected via=" + via + " url=" + shortUrl(url));
                 }
             }
@@ -737,9 +822,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         if (wv == null || !sNightMode) return;
         if (hintUrl != null && !hintUrl.isEmpty() && !isGoogleSerpUrl(hintUrl)) return;
         try {
-            try {
-                wv.setBackgroundColor(OLED_BLACK);
-            } catch (Throwable ignored) {}
+            darkenWebViewBacking(wv);
             wv.post(() -> injectSerp(wv, hintUrl, via, 0L));
             wv.postDelayed(() -> injectSerp(wv, hintUrl, via + "+350", 0L), 350L);
             wv.postDelayed(() -> injectSerp(wv, hintUrl, via + "+1200", 0L), 1200L);
@@ -788,22 +871,6 @@ public final class OledHook implements IXposedHookLoadPackage {
 
         hookWebViewClientHierarchy(WebViewClient.class);
         hookWebChromeClientHierarchy(WebChromeClient.class);
-
-        try {
-            XposedBridge.hookAllConstructors(WebView.class, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (!sNightMode || !(param.thisObject instanceof WebView)) return;
-                    try {
-                        ((WebView) param.thisObject).setBackgroundColor(OLED_BLACK);
-                    } catch (Throwable ignored) {}
-                }
-            });
-            sHooksOk.incrementAndGet();
-        } catch (Throwable t) {
-            sHooksFail.incrementAndGet();
-            XposedBridge.log(TAG + "WARN WebView ctor hook failed: " + t.getClass().getSimpleName());
-        }
 
         safeHookMethod(View.class, "onAttachedToWindow", new XC_MethodHook() {
             @Override
@@ -862,7 +929,6 @@ public final class OledHook implements IXposedHookLoadPackage {
         safeHookAllMethods(WebView.class, "postUrl", loadHook);
         safeHookAllMethods(WebView.class, "reload", loadHook);
 
-        // Hook WebView.evaluateJavascript directly AND store the Method for invokeOriginalMethod
         try {
             sWebViewEvalJsMethod = WebView.class.getDeclaredMethod("evaluateJavascript", String.class, ValueCallback.class);
             XposedBridge.hookMethod(sWebViewEvalJsMethod, new XC_MethodHook() {
@@ -915,31 +981,32 @@ public final class OledHook implements IXposedHookLoadPackage {
 
         return "(function(){try{"
                 + "var css='"
-                + ":root{--COEmY:#000!important;--xhUGwc:#000!important;--m3c1:#000!important;--m3c2:#0a0a0a!important;"
-                + "--m3c6:#0c0c0c!important;--m3c7:#101010!important;--m3c11:#eaeaea!important;--m3c15:" + accLight + "!important;"
+                + ":root{--COEmY:#000!important;--xhUGwc:#000!important;--m3c1:#000!important;--m3c2:#0b0b0b!important;"
+                + "--m3c6:#0e0e0e!important;--m3c7:#141414!important;--m3c11:#eaeaea!important;--m3c15:" + accLight + "!important;"
                 + "--m3c17:" + accBorder + "!important;--YLNNHc:#eaeaea!important;--IXoxUe:#9e9e9e!important;"
-                + "--TMYS9:" + accLight + "!important;--JKqx2:" + accLight + "!important;--bbQxAb:#c6c6c6!important;--gS5jXb:#262626!important;}"
+                + "--TMYS9:" + accLight + "!important;--JKqx2:" + accLight + "!important;--bbQxAb:#c6c6c6!important;--gS5jXb:#222!important;}"
                 + "html,body,#main,#cnt,#rcnt,#center_col,#search,#rso,#top_nav,#appbar,.srp,.sfbg,header,footer,"
                 + "[role=\"banner\"],[role=\"navigation\"],[role=\"main\"],[role=\"tablist\"],#hdtb,#hdtb-msb,#extabar{"
                 + "background:#000!important;background-color:#000!important;}"
-                // Accented OLED result cards, news cards & featured boxes
-                + ".g,.MjjYud>.Ww4FFb,.mnr-c,.xpd,.kp-wholepage,.ULSxyf,g-card,g-inner-card,[data-sokoban-container]{"
-                + "background:#090909!important;background-color:#090909!important;"
-                + "border:1px solid " + accBorder + "!important;border-radius:14px!important;}"
-                // Accented search bar, query chips & Show more button
-                + "form[role=\"search\"]>div,textarea[name=\"q\"],input[name=\"q\"],.RNNXgb,.A8SBwf{"
-                + "background:#0e0e0e!important;border:1px solid " + accBorder + "!important;}"
-                + "g-scrolling-carousel a,g-scrolling-carousel [role=\"button\"],[role=\"listitem\"]>a,"
-                + ".qR29te,.K8tyEc,.s75CSd{background-color:#0c0c0c!important;border:1px solid " + accBorder + "!important;border-radius:12px!important;}"
-                // Monochrome ColorBlendr links, active tabs & AI Overview citation highlights
+                // Keep top tab strip clean pure black with zero stray vertical borders
+                + "[role=\"tablist\"] *,#hdtb *,#top_nav *{border-left-width:0!important;border-right-width:0!important;}"
+                // Rounded query refinement chips
+                + "g-scrolling-carousel a,g-scrolling-carousel [role=\"button\"],.qR29te,.K8tyEc,.s75CSd{"
+                + "background-color:#0c0c0c!important;border:1px solid " + accBorder + "!important;border-radius:14px!important;}"
+                // Rounded accented result cards (applied cleanly by JS card tagger to prevent empty/nested boxes)
+                + "[data-goled-card=\"1\"]{"
+                + "background:#0b0b0b!important;background-color:#0b0b0b!important;"
+                + "border:1px solid " + accBorder + "!important;border-radius:16px!important;"
+                + "margin:10px 8px!important;padding:12px 14px!important;box-sizing:border-box!important;overflow:hidden!important;}"
+                // Clean soft monochrome AI Overview highlights (no outline boxes around inline text)
+                + "mark,span[data-goled-hl=\"1\"]{"
+                + "background-color:#262626!important;color:#fff!important;border:none!important;border-radius:4px!important;padding:0 3px!important;}"
                 + "a,a h3,[role=\"link\"],.LC20lb,.MBeuO,.oewGkc{color:" + accLight + "!important;}"
                 + "a:visited,a:visited h3{color:" + accMid + "!important;}"
-                + "mark,span[style*=\"background\"]{background-color:" + accCont + "!important;color:#fff!important;}"
-                + "[aria-selected=\"true\"],[aria-current=\"page\"]{color:#fff!important;border-color:" + accLight + "!important;}"
-                + "hr,[role=\"separator\"]{border-color:#222!important;background:#000!important;}"
+                + "[aria-selected=\"true\"],[aria-current=\"page\"]{color:#fff!important;border-bottom-color:" + accLight + "!important;}"
+                + "hr,[role=\"separator\"]{border-color:#1c1c1c!important;background:#000!important;}"
                 + "';"
                 + "var mode='none';"
-                // Primary CSP-safe path: adoptedStyleSheets bypasses style-src nonce checks
                 + "try{if(document.adoptedStyleSheets!==undefined){"
                 + "var sh=window.__gOledSheet;if(!sh){sh=new CSSStyleSheet();window.__gOledSheet=sh;}"
                 + "sh.replaceSync(css);"
@@ -947,48 +1014,67 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "if(arr.indexOf(sh)<0){arr.push(sh);document.adoptedStyleSheets=arr;}"
                 + "mode='adopted';"
                 + "}}catch(e){}"
-                // Fallback <style> tag
                 + "try{var st=document.getElementById('g-oled-mono');"
                 + "if(!st){st=document.createElement('style');st.id='g-oled-mono';}"
                 + "st.textContent=css;(document.head||document.documentElement).appendChild(st);"
                 + "if(mode==='none')mode='style';"
                 + "}catch(e){}"
-                // Idempotent two-phase Read-Then-Write rAF sweep (handles Shadow DOM + rounded accented boxes)
+                // Idempotent two-phase Read-Then-Write sweep (0 polling, no tab hairlines, no inline text boxes)
                 + "if(!window.__gOledRun){"
                 + "var q=new Set(),raf=0;"
+                + "var SKIP_TAG={IMG:1,VIDEO:1,SVG:1,CANVAS:1,PATH:1,PICTURE:1,SCRIPT:1,STYLE:1};"
+                + "var INLINE_TAG={SPAN:1,MARK:1,A:1,P:1,EM:1,STRONG:1,B:1,I:1,H1:1,H2:1,H3:1,H4:1,LI:1,UL:1,OL:1};"
                 + "function parseRgb(s){var m=/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/.exec(s);"
                 + "return m?[+m[1],+m[2],+m[3],m[4]===undefined?1:+m[4]]:null;}"
-                + "function flush(){raf=0;var nodes=Array.from(q);q.clear();var bgW=[],bdW=[],fgW=[];"
+                + "function isBlue(c){return c&&c[3]>0.25&&c[2]>c[1]&&c[1]>=c[0]&&(c[2]-c[0])>=20&&(c[2]-c[1])*6>=(c[2]-c[0]);}"
+                + "function tagCards(){"
+                + "var cand=document.querySelectorAll('#rso>div,.MjjYud>div,.mnr-c,.xpd,.kp-wholepage,g-card,[data-sokoban-container]');"
+                + "var toTag=[];"
+                + "for(var i=0;i<cand.length;i++){var el=cand[i];"
+                + "if(!el||!el.isConnected||el.hasAttribute('data-goled-card'))continue;"
+                + "if(el.closest('[data-goled-card],#hdtb,#top_nav,header,footer,[role=\"tablist\"],form[role=\"search\"],g-scrolling-carousel'))continue;"
+                + "if(el.offsetHeight<52||el.offsetWidth<140)continue;"
+                + "if(!el.querySelector('a,h3,img,p,span'))continue;"
+                + "var sub=el.querySelectorAll('.mnr-c,.xpd,.kp-wholepage,.MjjYud,[data-sokoban-container]');"
+                + "if(sub.length>0)continue;"
+                + "toTag.push(el);}"
+                + "for(var j=0;j<toTag.length;j++){toTag[j].setAttribute('data-goled-card','1');}"
+                + "}"
+                + "function flush(){raf=0;tagCards();var nodes=Array.from(q);q.clear();"
+                + "var bgW=[],bdColW=[],fgW=[],hlW=[];"
                 + "for(var i=0;i<nodes.length;i++){var el=nodes[i];if(!el||!el.isConnected)continue;"
-                + "var tag=el.tagName;if(tag==='IMG'||tag==='VIDEO'||tag==='SVG'||tag==='CANVAS'||tag==='PATH'||tag==='PICTURE')continue;"
+                + "var tag=el.tagName;if(SKIP_TAG[tag]||el.hasAttribute('data-goled-card'))continue;"
+                + "var isInline=!!INLINE_TAG[tag];"
+                + "var inCard=!!el.closest('[data-goled-card]');"
+                + "var inNav=!!el.closest('[role=\"tablist\"],#hdtb,#top_nav,header');"
                 + "var cs=getComputedStyle(el);"
-                + "var br=parseFloat(cs.borderTopLeftRadius)||0;"
                 + "var bg=parseRgb(cs.backgroundColor);"
-                + "if(bg&&bg[3]>0.4){var mx=Math.max(bg[0],bg[1],bg[2]),mn=Math.min(bg[0],bg[1],bg[2]);"
-                + "if(mx-mn<=18&&mx>0&&mx<=44){"
-                + "if(br>=8&&el.offsetWidth>40&&el.offsetWidth<window.innerWidth-16){bgW.push([el,'#0a0a0a']);bdW.push([el,'1px solid " + accBorder + "']);}"
-                + "else{bgW.push([el,'#000']);}}"
-                + "else if(mx-mn<=18&&mx>44&&mx<=70){bgW.push([el,'#0f0f0f']);bdW.push([el,'1px solid " + accBorder + "']);}"
-                + "else if(bg[2]>bg[1]&&bg[1]>=bg[0]&&(bg[2]-bg[0])>=20){bgW.push([el,'" + accCont + "']);}}"
-                + "var bdc=parseRgb(cs.borderTopColor);"
-                + "if(bdc&&bdc[3]>0.3&&parseFloat(cs.borderTopWidth)>0){var bmx=Math.max(bdc[0],bdc[1],bdc[2]),bmn=Math.min(bdc[0],bdc[1],bdc[2]);"
-                + "if(bmx-bmn<=18&&bmx>=35&&bmx<=110){bdW.push([el,'1px solid " + accBorder + "']);}}"
+                + "if(bg&&bg[3]>0.25){var mx=Math.max(bg[0],bg[1],bg[2]),mn=Math.min(bg[0],bg[1],bg[2]);"
+                + "if(isInline&&isBlue(bg)){hlW.push(el);}"
+                + "else if(!isInline&&mx-mn<=18&&mx>0&&mx<=44){bgW.push([el,inCard?'transparent':'#000']);}"
+                + "else if(!isInline&&mx-mn<=18&&mx>44&&mx<=74){bgW.push([el,inNav?'#000':'#141414']);}"
+                + "else if(!isInline&&isBlue(bg)){bgW.push([el,'" + accCont + "']);}}"
+                + "if(!isInline&&!inNav){"
+                + "var hasBd=(parseFloat(cs.borderTopWidth)>0||parseFloat(cs.borderBottomWidth)>0||parseFloat(cs.borderLeftWidth)>0||parseFloat(cs.borderRightWidth)>0);"
+                + "if(hasBd){var bdc=parseRgb(cs.borderTopColor)||parseRgb(cs.borderBottomColor);"
+                + "if(bdc&&bdc[3]>0.25){var bmx=Math.max(bdc[0],bdc[1],bdc[2]),bmn=Math.min(bdc[0],bdc[1],bdc[2]);"
+                + "if((bmx-bmn<=18&&bmx>=35&&bmx<=120)||isBlue(bdc)){bdColW.push([el,'" + accBorder + "']);}}}}"
                 + "var fg=parseRgb(cs.color);"
-                + "if(fg&&fg[3]>0.5&&fg[2]>fg[1]&&fg[1]>=fg[0]&&(fg[2]-fg[0])>=24&&(fg[2]-fg[1])*4>=(fg[2]-fg[0])){"
-                + "fgW.push([el,'" + accLight + "']);}}"
+                + "if(isBlue(fg)){fgW.push([el,'" + accLight + "']);}}"
                 + "for(var j=0;j<bgW.length;j++){bgW[j][0].style.setProperty('background-color',bgW[j][1],'important');}"
-                + "for(var k=0;k<bdW.length;k++){bdW[k][0].style.setProperty('border',bdW[k][1],'important');}"
-                + "for(var m=0;m<fgW.length;m++){fgW[m][0].style.setProperty('color',fgW[m][1],'important');}}"
+                + "for(var k=0;k<bdColW.length;k++){bdColW[k][0].style.setProperty('border-color',bdColW[k][1],'important');}"
+                + "for(var m=0;m<fgW.length;m++){fgW[m][0].style.setProperty('color',fgW[m][1],'important');}"
+                + "for(var h=0;h<hlW.length;h++){hlW[h].setAttribute('data-goled-hl','1');}}"
                 + "window.__gOledRun=function(root){if(!root||root.nodeType!==1)return;q.add(root);"
                 + "var ch=root.querySelectorAll('div,section,article,header,nav,aside,a,span,h3,button,g-card,mark');"
-                + "for(var i=0;i<ch.length&&i<500;i++){var c=ch[i];q.add(c);if(c.shadowRoot)window.__gOledRun(c.shadowRoot);}"
+                + "for(var i=0;i<ch.length&&i<550;i++){var c=ch[i];q.add(c);if(c.shadowRoot)window.__gOledRun(c.shadowRoot);}"
                 + "if(!raf)raf=requestAnimationFrame(flush);};"
                 + "new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){var ad=ms[i].addedNodes;"
                 + "for(var j=0;j<ad.length;j++)if(ad[j].nodeType===1)window.__gOledRun(ad[j]);}})"
                 + ".observe(document.documentElement,{childList:true,subtree:true});"
                 + "}"
                 + "window.__gOledRun(document.body||document.documentElement);"
-                + "return 'ok:'+mode+':els='+(document.body?document.body.getElementsByTagName('*').length:0);"
+                + "return 'ok:'+mode+':els='+(document.body?document.body.getElementsByTagName('*').length:0)+':cards='+document.querySelectorAll('[data-goled-card]').length;"
                 + "}catch(e){return 'err:'+e;}})();";
     }
 }
