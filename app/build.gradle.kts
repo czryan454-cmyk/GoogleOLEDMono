@@ -10,8 +10,8 @@ android {
         applicationId = "com.neeraj.googleoled"
         minSdk = 31
         targetSdk = 35
-        versionCode = 150
-        versionName = "1.5"
+        versionCode = 160
+        versionName = "1.6"
     }
 
     signingConfigs {
