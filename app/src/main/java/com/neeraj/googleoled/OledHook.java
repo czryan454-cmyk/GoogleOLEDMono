@@ -1,6 +1,7 @@
 package com.neeraj.googleoled;
 
 import android.app.Activity;
+import android.app.Application;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.content.res.Resources;
@@ -29,6 +30,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -37,6 +39,8 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public final class OledHook implements IXposedHookLoadPackage {
+
+    private static final String TAG = "[GoogleOLEDMono] ";
 
     private static final String PKG_SEARCH   = "com.google.android.googlequicksearchbox";
     private static final String PKG_PLAY     = "com.android.vending";
@@ -55,12 +59,14 @@ public final class OledHook implements IXposedHookLoadPackage {
     // Live ColorBlendr monochrome accent ramp (read once before hooks attach)
     private static volatile int sAccentLight     = 0xFFD4D4D4; // system_accent1_200
     private static volatile int sAccentMid       = 0xFFA8A8A8; // system_accent1_300
-    private static volatile int sAccentBoxBorder = 0xFF3E3E3E; // crisp SERP box accent border
+    private static volatile int sAccentBoxBorder = 0xFF424242; // crisp SERP box border
     private static volatile int sAccentContainer = 0xFF2E2E2E; // system_accent1_700
-    private static volatile int sAccentDarkCont  = 0xFF141414; // system_accent1_800
 
+    // Default true until real App/Activity Configuration explicitly reports UI_MODE_NIGHT_NO
+    private static volatile boolean sNightMode   = true;
     private static volatile boolean sIsSearchApp = false;
 
+    private static final AtomicBoolean sLoggedSerp = new AtomicBoolean(false);
     private static final ConcurrentHashMap<Integer, Integer> sResCache = new ConcurrentHashMap<>(512);
     private static final Set<Class<?>> sHookedWebClients =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -81,6 +87,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         // Read live ColorBlendr monochrome accents BEFORE attaching Resources hooks
         loadColorBlendrMonochromeAccents();
 
+        hookNightModeTracking();
         hookResourcesAndTheme();
         hookColorStateLists();
         hookWindowAndViews();
@@ -90,6 +97,9 @@ public final class OledHook implements IXposedHookLoadPackage {
         if (sIsSearchApp) {
             hookSearchWebView();
         }
+
+        XposedBridge.log(TAG + "v1.2 active in " + proc
+                + " (accent=" + hexRgb(sAccentLight) + " border=" + hexRgb(sAccentBoxBorder) + ")");
     }
 
     private static boolean shouldHookProcess(String pkg, String proc) {
@@ -109,13 +119,40 @@ public final class OledHook implements IXposedHookLoadPackage {
         return PKG_TV.equals(pkg) && proc.equals(PKG_TV);
     }
 
-    private static boolean isNightMode() {
-        try {
-            Configuration cfg = Resources.getSystem().getConfiguration();
-            return (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        } catch (Throwable t) {
-            return true;
+    private static void updateNightMode(Configuration cfg) {
+        if (cfg == null) return;
+        int mode = cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        if (mode == Configuration.UI_MODE_NIGHT_YES) {
+            sNightMode = true;
+        } else if (mode == Configuration.UI_MODE_NIGHT_NO) {
+            sNightMode = false;
         }
+    }
+
+    private static void hookNightModeTracking() {
+        try {
+            XposedHelpers.findAndHookMethod(Application.class, "onCreate", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Application app = (Application) param.thisObject;
+                    if (app != null && app.getResources() != null) {
+                        updateNightMode(app.getResources().getConfiguration());
+                    }
+                }
+            });
+            XposedHelpers.findAndHookMethod(Application.class, "onConfigurationChanged", Configuration.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    updateNightMode((Configuration) param.args[0]);
+                }
+            });
+            XposedHelpers.findAndHookMethod(Activity.class, "onConfigurationChanged", Configuration.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    updateNightMode((Configuration) param.args[0]);
+                }
+            });
+        } catch (Throwable ignored) {}
     }
 
     private static void loadColorBlendrMonochromeAccents() {
@@ -124,11 +161,10 @@ public final class OledHook implements IXposedHookLoadPackage {
             sAccentLight     = toMonochrome(sys.getColor(android.R.color.system_accent1_200, null), 0xFFD4D4D4);
             sAccentMid       = toMonochrome(sys.getColor(android.R.color.system_accent1_300, null), 0xFFA8A8A8);
             sAccentContainer = toMonochrome(sys.getColor(android.R.color.system_accent1_700, null), 0xFF2E2E2E);
-            sAccentDarkCont  = toMonochrome(sys.getColor(android.R.color.system_accent1_800, null), 0xFF141414);
-            int rawBorder    = toMonochrome(sys.getColor(android.R.color.system_accent1_600, null), 0xFF3E3E3E);
+            int rawBorder    = toMonochrome(sys.getColor(android.R.color.system_accent1_600, null), 0xFF424242);
             int by = rawBorder & 0xFF;
-            if (by < 0x34) by = 0x3A;
-            else if (by > 0x58) by = 0x4E;
+            if (by < 0x38) by = 0x3E;
+            else if (by > 0x5C) by = 0x52;
             sAccentBoxBorder = 0xFF000000 | (by << 16) | (by << 8) | by;
         } catch (Throwable ignored) {
             // Keep verified ColorBlendr monochrome defaults
@@ -283,7 +319,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         XC_MethodHook getColorHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                if (!isNightMode()) return;
+                if (!sNightMode) return;
                 Object resObj = param.getResult();
                 if (!(resObj instanceof Integer)) return;
                 int orig = (Integer) resObj;
@@ -311,7 +347,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(TypedArray.class, "getColor", int.class, int.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     Object resObj = param.getResult();
                     if (!(resObj instanceof Integer)) return;
                     int orig = (Integer) resObj;
@@ -326,13 +362,13 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 1b: Stateful ColorStateList & TextView (Fixes Blue Bottom-Nav Labels)
+    // Layer 1b: Stateful ColorStateList & TextView
     // -------------------------------------------------------------------------
     private static void hookColorStateLists() {
         XC_MethodHook cslHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                if (!isNightMode()) return;
+                if (!sNightMode) return;
                 Object resObj = param.getResult();
                 if (!(resObj instanceof Integer)) return;
                 int orig = (Integer) resObj;
@@ -350,7 +386,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(TextView.class, "setTextColor", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     int orig = (Integer) param.args[0];
                     int mapped = remapColor(orig, false);
                     if (mapped != orig) param.args[0] = mapped;
@@ -367,8 +403,11 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(Activity.class, "onCreate", Bundle.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
                     Activity act = (Activity) param.thisObject;
+                    if (act != null && act.getResources() != null) {
+                        updateNightMode(act.getResources().getConfiguration());
+                    }
+                    if (!sNightMode || act == null) return;
                     Window w = act.getWindow();
                     if (w != null) {
                         w.setBackgroundDrawable(new ColorDrawable(OLED_BLACK));
@@ -382,7 +421,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         XC_MethodHook barColorHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!isNightMode()) return;
+                if (!sNightMode) return;
                 int orig = (Integer) param.args[0];
                 int mapped = remapColor(orig, true);
                 if (mapped != orig) param.args[0] = mapped;
@@ -398,7 +437,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(View.class, "setBackgroundColor", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     int orig = (Integer) param.args[0];
                     int mapped = remapColor(orig, true);
                     if (mapped != orig) param.args[0] = mapped;
@@ -414,7 +453,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         XC_MethodHook drawableColorHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!isNightMode()) return;
+                if (!sNightMode) return;
                 int orig = (Integer) param.args[0];
                 int mapped = remapColor(orig, true);
                 if (mapped != orig) param.args[0] = mapped;
@@ -428,7 +467,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(GradientDrawable.class, "setColor", ColorStateList.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     ColorStateList csl = (ColorStateList) param.args[0];
                     if (csl == null || csl.isStateful()) return;
                     int orig = csl.getDefaultColor();
@@ -441,7 +480,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         XC_MethodHook accentOnlyHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!isNightMode()) return;
+                if (!sNightMode) return;
                 int orig = (Integer) param.args[0];
                 int mapped = remapColor(orig, false);
                 if (mapped != orig) param.args[0] = mapped;
@@ -456,14 +495,14 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 4: Jetpack Compose & Canvas Hot Path (Android 16 Wide-Gamut Safe)
+    // Layer 4: Jetpack Compose & Canvas Hot Path
     // -------------------------------------------------------------------------
     private static void hookPaintAndCanvas() {
         try {
             XposedHelpers.findAndHookMethod(Paint.class, "setColor", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     int orig = (Integer) param.args[0];
                     int mapped = remapColor(orig, true);
                     if (mapped != orig) param.args[0] = mapped;
@@ -473,7 +512,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(Paint.class, "setColor", long.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     long origLong = (Long) param.args[0];
                     if (!Color.isSrgb(origLong)) return;
                     int orig = Color.toArgb(origLong);
@@ -486,7 +525,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         XC_MethodHook canvasIntHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!isNightMode()) return;
+                if (!sNightMode) return;
                 int orig = (Integer) param.args[0];
                 int mapped = remapColor(orig, true);
                 if (mapped != orig) param.args[0] = mapped;
@@ -496,7 +535,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         XC_MethodHook canvasLongHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!isNightMode()) return;
+                if (!sNightMode) return;
                 long origLong = (Long) param.args[0];
                 if (!Color.isSrgb(origLong)) return;
                 int orig = Color.toArgb(origLong);
@@ -515,7 +554,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(Canvas.class, "drawRGB", int.class, int.class, int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     int orig = Color.rgb((Integer) param.args[0], (Integer) param.args[1], (Integer) param.args[2]);
                     int mapped = remapColor(orig, true);
                     if (mapped != orig) {
@@ -529,7 +568,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(Canvas.class, "drawARGB", int.class, int.class, int.class, int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     int orig = Color.argb((Integer) param.args[0], (Integer) param.args[1], (Integer) param.args[2], (Integer) param.args[3]);
                     int mapped = remapColor(orig, true);
                     if (mapped != orig) {
@@ -543,7 +582,7 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     // -------------------------------------------------------------------------
-    // Layer 5: Google Search WebView SERP (Full Chain + Accented OLED Boxes)
+    // Layer 5: Google Search WebView SERP (CSP-Safe adoptedStyleSheets + Boxes)
     // -------------------------------------------------------------------------
     private static void hookMethodIfDeclared(Class<?> cls, String name, Class<?>[] params, XC_MethodHook hook) {
         try {
@@ -553,17 +592,20 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     private static void injectSerp(final WebView wv, final String hintUrl) {
-        if (wv == null || !isNightMode()) return;
+        if (wv == null || !sNightMode) return;
         try {
             String url = (hintUrl != null && !hintUrl.isEmpty()) ? hintUrl : wv.getUrl();
             if (!isGoogleSerpUrl(url)) return;
             wv.setBackgroundColor(OLED_BLACK);
             wv.evaluateJavascript(buildSearchOledJs(), null);
+            if (sLoggedSerp.compareAndSet(false, true)) {
+                XposedBridge.log(TAG + "SERP injected url=" + (url != null ? url.substring(0, Math.min(url.length(), 48)) : "null"));
+            }
         } catch (Throwable ignored) {}
     }
 
     private static void scheduleSerpInject(final WebView wv, final String hintUrl) {
-        if (wv == null || !isNightMode()) return;
+        if (wv == null || !sNightMode) return;
         if (hintUrl != null && !hintUrl.isEmpty() && !isGoogleSerpUrl(hintUrl)) return;
         try {
             wv.setBackgroundColor(OLED_BLACK);
@@ -608,14 +650,13 @@ public final class OledHook implements IXposedHookLoadPackage {
             protected void afterHookedMethod(MethodHookParam p) {
                 if (p.args != null && p.args.length >= 2 && p.args[0] instanceof WebView) {
                     int prog = (Integer) p.args[1];
-                    if (prog >= 60) {
+                    if (prog >= 50) {
                         injectSerp((WebView) p.args[0], null);
                     }
                 }
             }
         };
 
-        // Hook base classes immediately so non-overridden callbacks still fire
         hookWebViewClientHierarchy(WebViewClient.class, clientInjectHook);
         hookWebChromeClientHierarchy(WebChromeClient.class, chromeProgressHook);
 
@@ -623,10 +664,19 @@ public final class OledHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllConstructors(WebView.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (!isNightMode()) return;
+                    if (!sNightMode) return;
                     try {
                         ((WebView) param.thisObject).setBackgroundColor(OLED_BLACK);
                     } catch (Throwable ignored) {}
+                }
+            });
+
+            XposedHelpers.findAndHookMethod(WebView.class, "onAttachedToWindow", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof WebView) {
+                        scheduleSerpInject((WebView) param.thisObject, null);
+                    }
                 }
             });
 
@@ -650,7 +700,6 @@ public final class OledHook implements IXposedHookLoadPackage {
                 }
             });
 
-            // Catch direct SERP loads (loadUrl / loadDataWithBaseURL / loadData)
             XC_MethodHook loadUrlHook = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -711,26 +760,30 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "html,body,#main,#cnt,#rcnt,#center_col,#search,#rso,#top_nav,#appbar,.srp,.sfbg,header,footer,"
                 + "[role=\"banner\"],[role=\"navigation\"],[role=\"main\"],[role=\"tablist\"],#hdtb,#hdtb-msb,#extabar{"
                 + "background:#000!important;background-color:#000!important;}"
-                // Accented OLED result cards & featured boxes
                 + ".g,.MjjYud>.Ww4FFb,.mnr-c,.xpd,.kp-wholepage,.ULSxyf,g-card,g-inner-card,[data-sokoban-container]{"
                 + "background:#080808!important;background-color:#080808!important;"
                 + "border:1px solid " + accBorder + "!important;border-radius:14px!important;}"
-                // Accented query refinement chips & search box
                 + "form[role=\"search\"]>div,textarea[name=\"q\"],input[name=\"q\"],.RNNXgb,.A8SBwf{"
                 + "background:#0f0f0f!important;border:1px solid " + accBorder + "!important;}"
                 + "g-scrolling-carousel a,g-scrolling-carousel [role=\"button\"],[role=\"listitem\"]>a,"
                 + ".qR29te,.K8tyEc,.s75CSd{background-color:#0c0c0c!important;border:1px solid " + accBorder + "!important;border-radius:12px!important;}"
-                // Monochrome ColorBlendr links & active tab accent
                 + "a,a h3,[role=\"link\"],.LC20lb,.MBeuO,.oewGkc{color:" + accLight + "!important;}"
                 + "a:visited,a:visited h3{color:" + accMid + "!important;}"
                 + "[aria-selected=\"true\"],[aria-current=\"page\"]{color:#fff!important;border-color:" + accLight + "!important;}"
                 + "hr,[role=\"separator\"]{border-color:#1f1f1f!important;background:#000!important;}"
                 + "';"
-                + "var st=document.getElementById('g-oled-mono');"
+                // Primary CSP-safe path: adoptedStyleSheets bypasses style-src nonce checks
+                + "try{if(document.adoptedStyleSheets!==undefined){"
+                + "var sh=window.__gOledSheet;if(!sh){sh=new CSSStyleSheet();window.__gOledSheet=sh;}"
+                + "sh.replaceSync(css);"
+                + "var arr=Array.prototype.slice.call(document.adoptedStyleSheets);"
+                + "if(arr.indexOf(sh)<0){arr.push(sh);document.adoptedStyleSheets=arr;}"
+                + "}}catch(e){}"
+                // Fallback <style> tag
+                + "try{var st=document.getElementById('g-oled-mono');"
                 + "if(!st){st=document.createElement('style');st.id='g-oled-mono';}"
-                + "st.textContent=css;"
-                + "(document.head||document.documentElement).appendChild(st);"
-                // Idempotent two-phase Read-Then-Write rAF sweep (safe across SPA/reused WebViews)
+                + "st.textContent=css;(document.head||document.documentElement).appendChild(st);}catch(e){}"
+                // Idempotent two-phase Read-Then-Write rAF sweep (0 polling)
                 + "if(!window.__gOledRun){"
                 + "var q=new Set(),raf=0;"
                 + "function parseRgb(s){var m=/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/.exec(s);"
@@ -762,3 +815,4 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "})();";
     }
 }
+
