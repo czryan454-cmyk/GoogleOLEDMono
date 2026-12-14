@@ -49,10 +49,11 @@ public final class OledHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "[GoogleOLEDMono] ";
 
-    private static final String PKG_SEARCH   = "com.google.android.googlequicksearchbox";
-    private static final String PKG_PLAY     = "com.android.vending";
-    private static final String PKG_MESSAGES = "com.google.android.apps.messaging";
-    private static final String PKG_TV       = "com.google.android.videos";
+    private static final String PKG_SEARCH     = "com.google.android.googlequicksearchbox";
+    private static final String PKG_PLAY       = "com.android.vending";
+    private static final String PKG_MESSAGES   = "com.google.android.apps.messaging";
+    private static final String PKG_TV         = "com.google.android.videos";
+    private static final String PKG_PLAY_GAMES = "com.google.android.play.games";
 
     private static final int OLED_BLACK       = 0xFF000000;
     private static final int ELEVATED_CARD    = 0xFF121212;
@@ -81,6 +82,7 @@ public final class OledHook implements IXposedHookLoadPackage {
 
     private static volatile boolean sNightMode   = true;
     private static volatile boolean sIsSearchApp = false;
+    private static volatile boolean sIsPlayGames = false;
 
     private static final AtomicInteger sHooksOk   = new AtomicInteger(0);
     private static final AtomicInteger sHooksFail = new AtomicInteger(0);
@@ -113,6 +115,7 @@ public final class OledHook implements IXposedHookLoadPackage {
         }
 
         sIsSearchApp = PKG_SEARCH.equals(pkg);
+        sIsPlayGames = PKG_PLAY_GAMES.equals(pkg);
 
         loadColorBlendrMonochromeAccents();
 
@@ -127,7 +130,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             hookSearchWebView();
         }
 
-        XposedBridge.log(TAG + "v1.6 active in " + proc
+        XposedBridge.log(TAG + "v1.7 active in " + proc
                 + " (ok=" + sHooksOk.get() + " fail=" + sHooksFail.get()
                 + " accent=" + hexRgb(sAccentLight)
                 + " border=" + hexRgb(sAccentBoxBorder) + ")");
@@ -146,6 +149,9 @@ public final class OledHook implements IXposedHookLoadPackage {
         if (PKG_MESSAGES.equals(pkg)) {
             return proc.equals(PKG_MESSAGES)
                     || proc.equals(PKG_MESSAGES + ":locationsharing.messagingextension.bubbles");
+        }
+        if (PKG_PLAY_GAMES.equals(pkg)) {
+            return proc.equals(PKG_PLAY_GAMES);
         }
         return PKG_TV.equals(pkg) && proc.equals(PKG_TV);
     }
@@ -251,9 +257,16 @@ public final class OledHook implements IXposedHookLoadPackage {
         final int min = (r <= g) ? Math.min(r, b) : Math.min(g, b);
         final int delta = max - min;
 
+        // 1. Dark near-neutral surfaces -> OLED #000000 canvas + distinct elevated cards
         if (remapDarkSurfaces && delta <= 16 && max <= 74) {
             int out = color;
-            if (sIsSearchApp) {
+            if (sIsPlayGames) {
+                // Play Games inverts card/canvas brightness: hero cards sit at ~#121212 while canvas/nav sit at #202124
+                if (max <= 14) out = alpha;
+                else if (max <= 24) out = alpha | (ELEVATED_CARD & 0x00FFFFFF);
+                else if (max <= 44) out = alpha;
+                else out = alpha | (ELEVATED_SEARCH & 0x00FFFFFF);
+            } else if (sIsSearchApp) {
                 if (max <= 38) out = alpha;
                 else out = alpha | (ELEVATED_SEARCH & 0x00FFFFFF);
             } else {
@@ -266,6 +279,7 @@ public final class OledHook implements IXposedHookLoadPackage {
             return out;
         }
 
+        // 2. Google UI blues (188..245 deg) -> live ColorBlendr monochrome ramp
         if (delta >= 18 && b > g && g >= r && ((b - g) * 6 >= (b - r))) {
             final int y = (299 * r + 587 * g + 114 * b) / 1000;
             final int monoRgb;
@@ -277,6 +291,26 @@ public final class OledHook implements IXposedHookLoadPackage {
                 monoRgb = sAccentContainer & 0x00FFFFFF;
             } else if (y >= 24 && b < 90) {
                 monoRgb = 0x000000;
+            } else {
+                monoRgb = ON_ACCENT_DARK & 0x00FFFFFF;
+            }
+            int out = alpha | monoRgb;
+            if (out != color && sLoggedRemap.compareAndSet(false, true)) {
+                XposedBridge.log(TAG + "native remap active (" + hexRgb(color) + " -> " + hexRgb(out) + ")");
+            }
+            return out;
+        }
+
+        // 3. Play Games brand greens/teals (#34A853, #5BB974, #81C995, #00A878, #01875F) -> ColorBlendr monochrome
+        if (sIsPlayGames && delta >= 20 && g > r && g >= b && ((g - r) * 3 >= delta)) {
+            final int y = (299 * r + 587 * g + 114 * b) / 1000;
+            final int monoRgb;
+            if (y >= 115) {
+                monoRgb = sAccentLight & 0x00FFFFFF;
+            } else if (y >= 72) {
+                monoRgb = sAccentMid & 0x00FFFFFF;
+            } else if (y >= 36) {
+                monoRgb = sAccentContainer & 0x00FFFFFF;
             } else {
                 monoRgb = ON_ACCENT_DARK & 0x00FFFFFF;
             }
@@ -332,7 +366,11 @@ public final class OledHook implements IXposedHookLoadPackage {
     }
 
     private static int classifyTokenName(String n) {
-        if (n.contains("error") || n.contains("yellow") || n.contains("green") || n.contains("red")) {
+        if (n.equals("games_badge_logo_green")) {
+            return CACHE_KEEP_ORIG;
+        }
+        if (n.contains("error") || n.contains("yellow") || n.contains("red")
+                || (!sIsPlayGames && n.contains("green"))) {
             return CACHE_KEEP_ORIG;
         }
 
@@ -344,9 +382,21 @@ public final class OledHook implements IXposedHookLoadPackage {
                 || n.equals("m3_sys_color_dark_background")
                 || n.equals("m3_sys_color_dark_surface")
                 || n.equals("m3_sys_color_dark_surface_dim")
+                || n.equals("games_destination_bg")
+                || n.equals("games_client_ui_bg_gradient")
                 || n.contains("surface_container_lowest")
                 || (n.contains("dark") && n.contains("surface_container_low"))) {
             return OLED_BLACK;
+        }
+
+        if (n.equals("games__popup__background_dark")
+                || n.equals("games__popup_background_dark")
+                || n.equals("games__copy_box_background_dark")
+                || n.equals("games_image_placeholder_dark")
+                || n.equals("games__ghost_shimmer_dark")
+                || n.equals("games__colorSurfaceHighlight")
+                || n.equals("games__card_green_background")) {
+            return ELEVATED_CARD;
         }
 
         if (n.contains("dark") && n.contains("surface_container_high")) {
@@ -379,7 +429,10 @@ public final class OledHook implements IXposedHookLoadPackage {
         if (n.equals("gm3_sys_color_dark_outline")
                 || n.equals("gm3_dark_default_color_outline")
                 || n.equals("m3_sys_color_dark_outline")
-                || n.equals("bugle_color_outline_variant")) {
+                || n.equals("bugle_color_outline_variant")
+                || n.equals("games__card_green_border")
+                || n.equals("games__card_green_border_dark")
+                || n.equals("games_metagame_avatar_outline")) {
             return OUTLINE_MONO;
         }
         if (n.contains("dark") && (n.contains("primary_container") || n.contains("secondary_container"))) {
@@ -980,19 +1033,15 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "[role=\"banner\"],[role=\"navigation\"],[role=\"main\"],[role=\"tablist\"],#hdtb,#hdtb-msb,#extabar{"
                 + "background:#000!important;background-color:#000!important;}"
                 + "[role=\"tablist\"] *,#hdtb *,#top_nav *{border-left-width:0!important;border-right-width:0!important;}"
-                // Rounded query refinement chips
                 + "g-scrolling-carousel a[role=\"button\"],.qR29te,.K8tyEc,.s75CSd{"
                 + "background-color:#0e0e0e!important;border:1px solid " + accBorder + "!important;border-radius:14px!important;}"
-                // Inner carousel cards (e.g. NewsBytes inside AI Overview): soft dark tile, no heavy outer margin
                 + "[data-goled-card=\"1\"] g-card,[data-goled-card=\"1\"] g-inner-card{"
                 + "background:#121212!important;background-color:#121212!important;"
                 + "border:1px solid #282828!important;border-radius:14px!important;}"
-                // Single clean outer box per top-level SERP section (zero nesting)
                 + "[data-goled-card=\"1\"]{"
                 + "background:#0a0a0a!important;background-color:#0a0a0a!important;"
                 + "border:1px solid " + accBorder + "!important;border-radius:16px!important;"
                 + "margin:8px 6px!important;padding:10px 12px!important;box-sizing:border-box!important;overflow:hidden!important;}"
-                // Soft monochrome AI Overview highlights (no outline boxes)
                 + "mark,span[data-goled-hl=\"1\"]{"
                 + "background-color:#262626!important;color:#fff!important;border:none!important;border-radius:4px!important;padding:0 3px!important;}"
                 + "a,a h3,[role=\"link\"],.LC20lb,.MBeuO,.oewGkc{color:" + accLight + "!important;}"
@@ -1013,7 +1062,6 @@ public final class OledHook implements IXposedHookLoadPackage {
                 + "st.textContent=css;(document.head||document.documentElement).appendChild(st);"
                 + "if(mode==='none')mode='style';"
                 + "}catch(e){}"
-                // Idempotent two-phase Read-Then-Write sweep (strict 1-box deduplication + gradient fade fix)
                 + "if(!window.__gOledRun){"
                 + "var q=new Set(),raf=0;"
                 + "var SKIP_TAG={IMG:1,VIDEO:1,SVG:1,CANVAS:1,PATH:1,PICTURE:1,SCRIPT:1,STYLE:1};"
